@@ -283,7 +283,7 @@ $url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_D
       <?php elseif($state == '2'): ?>
         <?php
         if(SHELL == true) {
-          $cmd_db = 'mysqldump --log-error=error_mysqldump '. DB_NAME .' > '. DB_NAME .'.sql -u '. DB_USER .' -p\''. DB_PASSWORD .'\'';
+          $cmd_db = 'mysqldump --log-error=error_mysqldump --no-tablespaces --host=' . DB_HOST . ' ' . DB_NAME .' > '. DB_NAME .'.sql -u '. DB_USER .' -p\''. DB_PASSWORD .'\'';
           $output_db = shell_exec($cmd_db);
           $log_db = file_get_contents('error_mysqldump');
           if($log_db > '') {
