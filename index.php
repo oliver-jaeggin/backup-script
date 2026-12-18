@@ -7,11 +7,17 @@
  * - Every action that changes something is a POST request protected by a CSRF token.
  * - Backup files get a random name and are only downloadable through this script after login.
  * - A .htaccess file blocks direct access to config.php, backups and log files.
+ * - The directory of this script is excluded from the file backup, so config.php
+ *   (which contains the database password) is never part of an archive.
  */
 
 const CONFIG_FILE = __DIR__ . '/config.php';
 const SESSION_IDLE_TIMEOUT = 1800; // seconds
 const MIN_PASSWORD_LENGTH = 12;
+
+// tar and the database dump can run for several minutes: raise PHP's time
+// limit. The @ suppresses the warning on hosts where set_time_limit() is restricted.
+@set_time_limit(300);
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -189,6 +195,20 @@ function backup_paths(): ?array {
   ];
 }
 
+/**
+ * Path of the script's own directory relative to SITE_BASE_DIR, or '' if the
+ * script does not live inside the backed-up directory. Used to keep config.php
+ * (which contains the database password) out of the backups.
+ */
+function script_dir_relative(): string {
+  $base_dir = rtrim(SITE_BASE_DIR, '/');
+  $script_dir = realpath(__DIR__);
+  if($base_dir === '' || $script_dir === false || !str_starts_with($script_dir, $base_dir . '/')) {
+    return '';
+  }
+  return substr($script_dir, strlen($base_dir) + 1);
+}
+
 /** Delete the files of a backup, returns a list of errors */
 function remove_backup_files(array $files): array {
   $errors = [];
@@ -203,7 +223,9 @@ function remove_backup_files(array $files): array {
 
 /** Quote a value for a MySQL/MariaDB option file */
 function option_file_value(string $value): string {
-  return '"'. str_replace('\\', '\\\\', $value) .'"';
+  // Inside double quotes the backslash is the escape character, so backslashes
+  // and double quotes must both be escaped (backslashes first, then quotes)
+  return '"'. str_replace(['\\', '"'], ['\\\\', '\"'], $value) .'"';
 }
 
 function spinner_icon(): string {
@@ -669,10 +691,6 @@ session_write_close();
           <p class="error"><?= h($setup_error); ?></p>
         <?php endforeach; ?>
         <form action="index.php" method="POST">
-          <?php
-          ini_set('max_execution_time', '300');
-          ini_set('set_time_limit', '0');
-          ?>
           <?= csrf_field(); ?>
           <input type="hidden" name="action" value="setup">
           <label for="site-name">
@@ -765,6 +783,11 @@ session_write_close();
       <?php elseif($state === '1'): ?>
         <?php
         $file_name_data = $paths['tar'];
+
+        // The script's own directory must not end up in the archive: config.php
+        // contains the database password in plain text
+        $script_rel = script_dir_relative();
+
         if($tar_bin !== '') {
           $index_file = $paths['base'] .'_index.txt';
           $log_file = $paths['base'] .'_tar.log';
@@ -774,9 +797,22 @@ session_write_close();
           @unlink($index_file);
           @unlink($log_file);
 
+          // tar stores member names relative to the filesystem root (the leading
+          // slash is removed), so the exclude pattern is built the same way
+          $exclude_opt = '';
+          if($script_rel !== '') {
+            $member_root = ltrim(rtrim(SITE_BASE_DIR, '/'), '/');
+            $exclude_pattern = ($member_root !== '' ? $member_root .'/': '') . $script_rel;
+            // fnmatch metacharacters would make the pattern match unintended paths
+            if(strpbrk($exclude_pattern, '*?[]\\') === false) {
+              $exclude_opt = ' --exclude='. escapeshellarg($exclude_pattern);
+            }
+          }
+
           // Every argument is escaped: no value from the configuration can inject shell commands
           // --index-file (list of archived files) is only supported by GNU tar
           $cmd_data = escapeshellarg($tar_bin)
+            . $exclude_opt
             . ($tar_gnu ? ' --index-file='. escapeshellarg($index_file) .' -v' : '')
             .' -c -f '. escapeshellarg($file_name_data)
             .' '. escapeshellarg(rtrim(SITE_BASE_DIR, '/') .'/')
@@ -808,8 +844,25 @@ session_write_close();
         else {
           @unlink($file_name_data);
           try {
+            // buildFromDirectory() has no way to exclude paths, so the directory
+            // is walked manually: the script's own directory is skipped (it
+            // contains config.php) and symlinks are never followed. Note: empty
+            // directories are not stored by buildFromIterator().
             $phar = new PharData($file_name_data);
-            $phar->buildFromDirectory(SITE_BASE_DIR .'/.');
+            $iterator = new RecursiveCallbackFilterIterator(
+              new RecursiveDirectoryIterator(SITE_BASE_DIR, FilesystemIterator::SKIP_DOTS),
+              function (SplFileInfo $file) use ($script_rel) {
+                if($file->isLink()) {
+                  return false;
+                }
+                if($script_rel !== '' && $file->isDir()
+                  && rtrim($file->getPathname(), '/') === rtrim(SITE_BASE_DIR, '/') .'/'. $script_rel) {
+                  return false;
+                }
+                return true;
+              }
+            );
+            $phar->buildFromIterator(new RecursiveIteratorIterator($iterator), rtrim(SITE_BASE_DIR, '/'));
 
             $bkp_data = true;
             $msg_state_data = 'Compressing files done';
