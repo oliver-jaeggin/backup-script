@@ -286,33 +286,14 @@ $url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_D
         elseif(SHELL != true) {
           try {
             $phar = new PharData($file_name .'.tar');
-            $base_dir = rtrim(SITE_BASE_DIR, '/');
-            $dirIterator = new RecursiveDirectoryIterator($base_dir, FilesystemIterator::SKIP_DOTS | FilesystemIterator::UNIX_PATHS);
-            $iterator = new RecursiveIteratorIterator($dirIterator, RecursiveIteratorIterator::SELF_FIRST, RecursiveIteratorIterator::CATCH_GET_CHILD);
-            $files = [];
-            foreach($iterator as $path => $info) {
-              $local_name = substr($path, strlen($base_dir) + 1);
-              // skip symlinks whose target no longer exists
-              if($info->isLink() && !file_exists($path)) {
-                continue;
-              }
-              if($info->isDir()) {
-                $phar->addEmptyDir($local_name);
-                continue;
-              }
-              if($info->isFile() && $info->isReadable()) {
-                $files[$local_name] = $path;
-              }
-            }
-            // map "name in archive => path on disk", so symlinks pointing outside SITE_BASE_DIR are included too
-            $phar->buildFromIterator(new ArrayIterator($files));
-
+            $phar->buildFromDirectory(SITE_BASE_DIR .'/.');
+  
             $bkp_data = true;
             $msg_state_data = 'Compressing files done';
           }
-          catch (Throwable $e) {
+          catch (Exception $e) {
             $bkp_data = false;
-            $msg_state_data = 'Error during compressing files: '. $e->getMessage();
+            $msg_state_data = 'Error during compressing files: /n'. $e->getMessage();
           }
         }
         ?>
