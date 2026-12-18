@@ -229,7 +229,7 @@ $url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_D
       <h1>Create a backup (step <?php echo $state; ?>)</h1>
       <?php if($state == '0'): ?>
         <p>Create backup for website "<?php echo SITE_NAME; ?>".</p>
-        <p>Ceate backup of all files in directory:</p>
+        <p>Ceate backup of all files in directory using <?= SHELL == true ? '<pre>tar</pre> (SSH)' : '<pre>PharData</pre> (PHP)'; ?>:</p>
         <pre><?php echo SITE_BASE_DIR; ?></pre>
         <a href="<?php echo $url .'?s=1'; ?>" onclick="this.setAttribute('disabled', '')">
           <svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -256,14 +256,33 @@ $url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_D
         elseif(SHELL != true) {
           try {
             $phar = new PharData($file_name .'.tar');
-            $phar->buildFromDirectory(SITE_BASE_DIR .'/.');
-  
+            $base_dir = rtrim(SITE_BASE_DIR, '/');
+            $dirIterator = new RecursiveDirectoryIterator($base_dir, FilesystemIterator::SKIP_DOTS | FilesystemIterator::UNIX_PATHS);
+            $iterator = new RecursiveIteratorIterator($dirIterator, RecursiveIteratorIterator::SELF_FIRST, RecursiveIteratorIterator::CATCH_GET_CHILD);
+            $files = [];
+            foreach($iterator as $path => $info) {
+              $local_name = substr($path, strlen($base_dir) + 1);
+              // skip symlinks whose target no longer exists
+              if($info->isLink() && !file_exists($path)) {
+                continue;
+              }
+              if($info->isDir()) {
+                $phar->addEmptyDir($local_name);
+                continue;
+              }
+              if($info->isFile() && $info->isReadable()) {
+                $files[$local_name] = $path;
+              }
+            }
+            // map "name in archive => path on disk", so symlinks pointing outside SITE_BASE_DIR are included too
+            $phar->buildFromIterator(new ArrayIterator($files));
+
             $bkp_data = true;
             $msg_state_data = 'Compressing files done';
           }
-          catch (Exception $e) {
+          catch (Throwable $e) {
             $bkp_data = false;
-            $msg_state_data = 'Error during compressing files: /n'. $e->getMessage();
+            $msg_state_data = 'Error during compressing files: '. $e->getMessage();
           }
         }
         ?>
