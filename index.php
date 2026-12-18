@@ -139,7 +139,7 @@ $url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_D
     }
   }
 </script>
-<body>  
+<body>
   <div>
     <?php if($config == false): ?>
       <h1>Configuration Backup Script</h1>
@@ -156,16 +156,43 @@ $url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_D
       $site_dir = isset($_SERVER['SCRIPT_NAME']) ? substr($_SERVER['SCRIPT_NAME'], 0, -10) : '';
       $site_url = isset($_SERVER['HTTP_HOST']) ? $_SERVER['HTTP_HOST'] : '';
 
+      // Detect if the database server runs MariaDB or MySQL
+      $db_type = 'mysql';
+      $db_detect_msg = '';
+      if($site_db == 'true' && $site_db_host && $site_db_user) {
+        if(class_exists('mysqli')) {
+          try {
+            // Connect without selecting a database: only the server version is needed
+            $detect_db = new mysqli($site_db_host, $site_db_user, $site_db_psw);
+            if(!$detect_db->connect_error) {
+              if(stripos($detect_db->server_info, 'mariadb') !== false) {
+                $db_type = 'mariadb';
+              }
+            }
+            else {
+              $db_detect_msg = ' (database type could not be detected, MySQL assumed)';
+            }
+            $detect_db->close();
+          }
+          catch (Throwable $e) {
+            $db_detect_msg = ' (database type could not be detected, MySQL assumed)';
+          }
+        }
+        else {
+          $db_detect_msg = ' (mysqli extension not available, MySQL assumed)';
+        }
+      }
+
       if($site_name > '' && $site_dir && $site_url):
         ?>
         <?php
         $file_config = $site_base_dir . $site_dir . '/config.php';
         $handle = fopen($file_config, 'a');
-        $data = 
+        $data =
           "<?php\n## Basic configuration\ndefine('SHELL', '". $shell ."');\ndefine('SITE_NAME', '". $site_name ."');\ndefine('SITE_HAS_DB', '". $site_db ."');\ndefine('SITE_BASE_DIR', '". $site_base_dir ."');\ndefine('SITE_DIR', '". $site_dir ."');\ndefine('SITE_URL', '". $site_url ."');\n##";
         fwrite($handle, $data);
         if($site_db == 'true') {
-          $data = "\n## Configuration database\ndefine('DB_NAME', '". $site_db_name ."');\ndefine('DB_USER', '". $site_db_user ."');\ndefine('DB_PASSWORD', '". $site_db_psw ."');\ndefine('DB_HOST', '". $site_db_host ."');\n##";
+          $data = "\n## Configuration database\ndefine('DB_NAME', '". $site_db_name ."');\ndefine('DB_USER', '". $site_db_user ."');\ndefine('DB_PASSWORD', '". $site_db_psw ."');\ndefine('DB_HOST', '". $site_db_host ."');\ndefine('DB_TYPE', '". $db_type ."');\n##";
           fwrite($handle, $data);
         }
         $config = true;
@@ -174,6 +201,9 @@ $url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_D
         fclose($handle);
         ?>
         <p>Setup configuration sucessfully</p>
+        <?php if($site_db == 'true'): ?>
+          <p>Database server detected: <?= $db_type == 'mariadb' ? 'MariaDB' : 'MySQL'; ?> <?= $db_detect_msg; ?></p>
+        <?php endif; ?>
         <a href="<?php echo $url .'?s=0'; ?>" onclick="window.location.reload()">Start your first backup</a>
 
       <?php else: ?>
@@ -222,7 +252,7 @@ $url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_D
           <button type="submit">
             <span>Save configuration</span>
           </button>
-        </form>      
+        </form>
       <?php endif; ?>
 
     <?php elseif($config == true): ?>
@@ -237,7 +267,7 @@ $url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_D
           </svg>
           <span>Backup files</span>
         </a>
-      
+
       <?php elseif($state == '1'): ?>
         <?php
         if(SHELL == true) {
@@ -302,7 +332,9 @@ $url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_D
       <?php elseif($state == '2'): ?>
         <?php
         if(SHELL == true) {
-          $cmd_db = 'mysqldump --log-error=error_mysqldump --no-tablespaces --host=' . DB_HOST . ' ' . DB_NAME .' > '. DB_NAME .'.sql -u '. DB_USER .' -p\''. DB_PASSWORD .'\'';
+          // Use mariadb-dump on MariaDB servers (mysqldump is deprecated/removed there)
+          $dump_cmd = (defined('DB_TYPE') && DB_TYPE == 'mariadb') ? 'mariadb-dump' : 'mysqldump';
+          $cmd_db = $dump_cmd .' --log-error=error_mysqldump --no-tablespaces --host=' . DB_HOST . ' ' . DB_NAME .' > '. DB_NAME .'.sql -u '. DB_USER .' -p\''. DB_PASSWORD .'\'';
           $output_db = shell_exec($cmd_db);
           $log_db = file_get_contents('error_mysqldump');
           if($log_db > '') {
@@ -317,7 +349,7 @@ $url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_D
         elseif(SHELL != true) {
           if(DB_NAME && DB_HOST && DB_USER && DB_PASSWORD) {
             $mysqli = new mysqli(DB_HOST, DB_USER, DB_PASSWORD, DB_NAME);
-    
+
             // open mysql connection
             if($mysqli->errno) {
               echo 'Errore di connessione al DB:' . $mysqli->error;
@@ -330,33 +362,33 @@ $url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_D
             $tables = array();
             $sql = "SHOW TABLES";
             $res = $mysqli->query($sql);
-    
+
             while ($row = $res->fetch_row()) {
                 $tables[] = $row[0];
             }
             // get content for every table
             $sqlScript = "";
             foreach ($tables as $table) {
-                
+
               // prepare SQLscript for creating table structure
               $query = "SHOW CREATE TABLE $table";
               $res = $mysqli->query($query);
               $row = $res->fetch_row();
-              
+
               $sqlScript .= "\n\n" . $row[1] . ";\n\n";
-              
+
               $query = "SELECT * FROM $table";
               $res = $mysqli->query($query);
-              
+
               $columnCount = mysqli_num_fields($res);
-              
+
               // prepare SQLscript for dumping data for each table
               for ($i = 0; $i < $columnCount; $i ++) {
                 while ($row = $res->fetch_row()) {
                   $sqlScript .= "INSERT INTO $table VALUES(";
                   for ($j = 0; $j < $columnCount; $j ++) {
                     $row[$j] = $row[$j];
-                    
+
                     if (isset($row[$j])) {
                       $sqlScript .= '"' . addslashes($row[$j]) . '"';
                     }
@@ -369,10 +401,10 @@ $url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_D
                   }
                   $sqlScript .= ");\n";
                 }
-              }        
-              $sqlScript .= "\n"; 
+              }
+              $sqlScript .= "\n";
             }
-    
+
             if(!empty($sqlScript)) {
               // Save the SQL script to a backup file
               $fileHandler = fopen(DB_NAME .'.sql', 'w+');
@@ -411,7 +443,7 @@ $url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_D
           if(SITE_HAS_DB == true) {
             $zip->addFile(DB_NAME .'.sql');
           }
-      
+
           // All files are added, so close the zip file.
           $zip->close();
           $bkp_zip = true;
@@ -466,7 +498,7 @@ $url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_D
         }
         ?>
 
-      <?php endif; ?> 
+      <?php endif; ?>
     <?php endif; ?>
   </div>
 </body>
