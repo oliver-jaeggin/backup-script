@@ -200,7 +200,7 @@ $url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_D
         fwrite($handle, $data);
         fclose($handle);
         ?>
-        <p>Setup configuration sucessfully</p>
+        <p>Setup configuration successfully</p>
         <?php if($site_db == 'true'): ?>
           <p>Database server detected: <?= $db_type == 'mariadb' ? 'MariaDB' : 'MySQL'; ?> <?= $db_detect_msg; ?></p>
         <?php endif; ?>
@@ -211,7 +211,10 @@ $url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_D
           <?php
           ini_set('max_execution_time', '300');
           ini_set('set_time_limit', '0');
-          if(is_callable('shell_exec') && false === stripos(ini_get('disable_functions'), 'shell_exec')) {
+          $disabled_functions = array_map('trim', explode(',', (string) ini_get('disable_functions')));
+          if(is_callable('shell_exec') && is_callable('exec')
+            && !in_array('shell_exec', $disabled_functions, true)
+            && !in_array('exec', $disabled_functions, true)) {
             $shell_access = true;
           }
           else {
@@ -222,7 +225,7 @@ $url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_D
           <label for="site-name">
             <p>Name of you site</p>
             <input type="text" name="site-name" id="site-name" required>
-            <p><i>The name will be used for the backups file name. Enter a short name usign only alphabetic charactes.</i></p>
+            <p><i>The name will be used for the backups file name. Enter a short name using only alphabetic characters.</i></p>
           </label>
           <label for="site-db">
             <input type="checkbox" name="site-db" id="site-db" value="true" onchange="toggleForm('site-db')">
@@ -259,7 +262,7 @@ $url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_D
       <h1>Create a backup (step <?php echo $state; ?>)</h1>
       <?php if($state == '0'): ?>
         <p>Create backup for website "<?php echo SITE_NAME; ?>".</p>
-        <p>Ceate backup of all files in directory using <?= SHELL == true ? '<code>tar</code> (SSH)' : '<code>PharData</code> (PHP)'; ?>:</p>
+        <p>Create backup of all files in directory using <?= SHELL == true ? '<code>tar</code> (SSH)' : '<code>PharData</code> (PHP)'; ?>:</p>
         <pre><?php echo SITE_BASE_DIR; ?></pre>
         <a href="<?php echo $url .'?s=1'; ?>" onclick="this.setAttribute('disabled', '')">
           <svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -270,35 +273,68 @@ $url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_D
 
       <?php elseif($state == '1'): ?>
         <?php
+        $file_name_data = $file_name .'.tar';
         if(SHELL == true) {
-          $cmd_data = 'tar --index-file=error_tar -v -c -f '. $file_name .'.tar '. SITE_BASE_DIR .'/';
-          $output_data = shell_exec($cmd_data);
-          $log_data = file_get_contents('error_tar');
-          if($log_data > '') {
-            $bkp_data = true;
-            $msg_state_data = 'Compressing files done';
+          if(!is_callable('exec')) {
+            $bkp_data = false;
+            $msg_state_data = 'The PHP function exec() is disabled on this server, but the configuration expects shell access.';
           }
           else {
-            $bkp_data = false;
-            $msg_state_data = 'Error during compressing files with the following command:<br><pre>'. $cmd_data .'</pre>';
+            $index_file = 'index_tar.txt';
+            $log_file = 'error_tar.log';
+
+            // Remove leftovers from previous runs so the result check can't be fooled
+            @unlink($file_name_data);
+            @unlink($index_file);
+            @unlink($log_file);
+
+            $cmd_data = 'tar --index-file='. $index_file .' -v -c -f '. $file_name_data .' '. SITE_BASE_DIR .'/ 2> '. $log_file;
+            exec($cmd_data, $output_data, $exit_code);
+
+            $log_data = file_exists($log_file) ? trim(file_get_contents($log_file)) : '';
+
+            if($exit_code === 0) {
+              $bkp_data = true;
+              $file_count = file_exists($index_file) ? count(file($index_file)) : 0;
+              $msg_state_data = 'Compressing files done ('. $file_count .' files archived)';
+            }
+            elseif($exit_code === 1) {
+              // tar exit code 1 = warnings only (e.g. "file changed as we read it"), archive is usable
+              $bkp_data = true;
+              $msg_state_data = 'Archive created, but tar reported warnings:<pre>'. htmlspecialchars($log_data) .'</pre>';
+            }
+            else {
+              $bkp_data = false;
+              $msg_state_data = 'Error during compressing files, tar exited with code '. $exit_code .'. Command:<br><pre>'. htmlspecialchars($cmd_data) .'</pre>'. ($log_data !== '' ? '<pre>'. htmlspecialchars($log_data) .'</pre>' : '');
+            }
+
+            @unlink($index_file);
+            @unlink($log_file);
           }
         }
         elseif(SHELL != true) {
+          @unlink($file_name_data);
           try {
-            $phar = new PharData($file_name .'.tar');
+            $phar = new PharData($file_name_data);
             $phar->buildFromDirectory(SITE_BASE_DIR .'/.');
-  
+
             $bkp_data = true;
             $msg_state_data = 'Compressing files done';
           }
-          catch (Exception $e) {
+          catch (Throwable $e) {
             $bkp_data = false;
-            $msg_state_data = 'Error during compressing files: /n'. $e->getMessage();
+            $msg_state_data = 'Error during compressing files: '. htmlspecialchars($e->getMessage());
           }
+        }
+        // Verify the archive really exists and is not empty
+        if($bkp_data && (!file_exists($file_name_data) || filesize($file_name_data) === 0)) {
+          $bkp_data = false;
+          $msg_state_data = 'The archive "'. $file_name_data .'" is missing or empty although no error was reported.';
         }
         ?>
         <?php if($bkp_data == true): ?>
-          <p>Created backup of all files sucessfully🎉</p>
+          <p>Created backup of all files successfully🎉</p>
+          <p><?php echo $msg_state_data; ?></p>
           <?php echo SITE_HAS_DB == true ? '<p>Go on with backup of database:</p><pre>'. DB_NAME .'</pre>' : '<p>Compress data in a ZIP archive and prepare for download:</p>'; ?>
           <a href="<?php echo SITE_HAS_DB == true ? $url .'?s=2' : $url .'?s=3'; ?>" onclick="this.setAttribute('disabled', '')">
             <svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -313,96 +349,160 @@ $url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_D
       <?php elseif($state == '2'): ?>
         <?php
         if(SHELL == true) {
-          // Use mariadb-dump on MariaDB servers (mysqldump is deprecated/removed there)
-          $dump_cmd = (defined('DB_TYPE') && DB_TYPE == 'mariadb') ? 'mariadb-dump' : 'mysqldump';
-          $cmd_db = $dump_cmd .' --log-error=error_mysqldump --no-tablespaces --host=' . DB_HOST . ' ' . DB_NAME .' > '. DB_NAME .'.sql -u '. DB_USER .' -p\''. DB_PASSWORD .'\'';
-          $output_db = shell_exec($cmd_db);
-          $log_db = file_get_contents('error_mysqldump');
-          if($log_db > '') {
+          if(!is_callable('exec')) {
             $bkp_db = false;
-            $msg_state_db = 'Error during backup of database:<br><pre>'. $log_db .'</pre>';
+            $msg_state_db = 'The PHP function exec() is disabled on this server, but the configuration expects shell access.';
           }
           else {
-            $bkp_db = true;
-            $msg_state_db = 'Backup of database done';
+            // Use mariadb-dump on MariaDB servers (mysqldump is deprecated/removed there)
+            $dump_cmd = (defined('DB_TYPE') && DB_TYPE == 'mariadb') ? 'mariadb-dump' : 'mysqldump';
+            $file_name_db = DB_NAME .'.sql';
+            $log_file_db = 'error_mysqldump.log';
+            $stderr_file_db = 'error_mysqldump_stderr.log';
+
+            // Remove leftovers from previous runs so the result check can't be fooled
+            @unlink($file_name_db);
+            @unlink($log_file_db);
+            @unlink($stderr_file_db);
+
+            $cmd_db = $dump_cmd .' --log-error='. $log_file_db .' --no-tablespaces --host=' . DB_HOST . ' ' . DB_NAME .' > '. $file_name_db .' -u '. DB_USER .' -p\''. DB_PASSWORD .'\' 2> '. $stderr_file_db;
+            exec($cmd_db, $output_db, $exit_code);
+
+            $log_db = file_exists($log_file_db) ? trim(file_get_contents($log_file_db)) : '';
+            // stderr captures shell-level problems, e.g. "command not found" when the dump binary is missing
+            $stderr_db = file_exists($stderr_file_db) ? trim(file_get_contents($stderr_file_db)) : '';
+
+            if($exit_code !== 0) {
+              $bkp_db = false;
+              $msg_state_db = 'The command "'. $dump_cmd .'" exited with code '. $exit_code .'.<pre>'. htmlspecialchars(trim($log_db ."\n". $stderr_db)) .'</pre>';
+            }
+            elseif(!file_exists($file_name_db) || filesize($file_name_db) === 0) {
+              // e.g. the dump binary is not installed: no error log gets written, no dump file
+              $bkp_db = false;
+              $msg_state_db = 'The dump file "'. $file_name_db .'" is missing or empty. Check that "'. $dump_cmd .'" is installed and the database credentials are correct.<pre>'. htmlspecialchars(trim($log_db ."\n". $stderr_db)) .'</pre>';
+            }
+            else {
+              $bkp_db = true;
+              $msg_state_db = 'Backup of database done ('. number_format(filesize($file_name_db)) .' bytes)';
+            }
+
+            @unlink($log_file_db);
+            @unlink($stderr_file_db);
           }
         }
         elseif(SHELL != true) {
-          if(DB_NAME && DB_HOST && DB_USER && DB_PASSWORD) {
-            $mysqli = new mysqli(DB_HOST, DB_USER, DB_PASSWORD, DB_NAME);
+          // Check which configuration values are missing
+          $missing_db_config = [];
+          if(!defined('DB_NAME') || !DB_NAME) { $missing_db_config[] = 'DB_NAME'; }
+          if(!defined('DB_HOST') || !DB_HOST) { $missing_db_config[] = 'DB_HOST'; }
+          if(!defined('DB_USER') || !DB_USER) { $missing_db_config[] = 'DB_USER'; }
+          if(!defined('DB_PASSWORD') || !DB_PASSWORD) { $missing_db_config[] = 'DB_PASSWORD'; }
 
-            // open mysql connection
-            if($mysqli->errno) {
-              echo 'Errore di connessione al DB:' . $mysqli->error;
-              exit();
-            }
-            else {
+          if(empty($missing_db_config)) {
+            try {
+              $mysqli = new mysqli(DB_HOST, DB_USER, DB_PASSWORD, DB_NAME);
+              // Note: PHP >= 8.1 throws a mysqli_sql_exception on connection error
               $mysqli->set_charset('utf8');
-            }
-            // get all tables
-            $tables = array();
-            $sql = "SHOW TABLES";
-            $res = $mysqli->query($sql);
 
-            while ($row = $res->fetch_row()) {
-                $tables[] = $row[0];
-            }
-            // get content for every table
-            $sqlScript = "";
-            foreach ($tables as $table) {
-
-              // prepare SQLscript for creating table structure
-              $query = "SHOW CREATE TABLE $table";
-              $res = $mysqli->query($query);
-              $row = $res->fetch_row();
-
-              $sqlScript .= "\n\n" . $row[1] . ";\n\n";
-
-              $query = "SELECT * FROM $table";
-              $res = $mysqli->query($query);
-
-              $columnCount = mysqli_num_fields($res);
-
-              // prepare SQLscript for dumping data for each table
-              for ($i = 0; $i < $columnCount; $i ++) {
-                while ($row = $res->fetch_row()) {
-                  $sqlScript .= "INSERT INTO $table VALUES(";
-                  for ($j = 0; $j < $columnCount; $j ++) {
-                    $row[$j] = $row[$j];
-
-                    if (isset($row[$j])) {
-                      $sqlScript .= '"' . addslashes($row[$j]) . '"';
-                    }
-                    else {
-                      $sqlScript .= '""';
-                    }
-                    if ($j < ($columnCount - 1)) {
-                      $sqlScript .= ',';
-                    }
-                  }
-                  $sqlScript .= ");\n";
-                }
+              // get all tables
+              $tables = array();
+              $sql = "SHOW TABLES";
+              $res = $mysqli->query($sql);
+              if($res === false) {
+                throw new RuntimeException('Query "'. $sql .'" failed: '. $mysqli->error);
               }
-              $sqlScript .= "\n";
-            }
+              while ($row = $res->fetch_row()) {
+                  $tables[] = $row[0];
+              }
+              $res->free();
 
-            if(!empty($sqlScript)) {
+              // get content for every table
+              $sqlScript = "";
+              foreach ($tables as $table) {
+
+                // prepare SQLscript for creating table structure
+                $query = "SHOW CREATE TABLE $table";
+                $res = $mysqli->query($query);
+                if($res === false) {
+                  throw new RuntimeException('Query "'. $query .'" failed: '. $mysqli->error);
+                }
+                $row = $res->fetch_row();
+
+                $sqlScript .= "\n\n" . $row[1] . ";\n\n";
+                $res->free();
+
+                $query = "SELECT * FROM $table";
+                $res = $mysqli->query($query);
+                if($res === false) {
+                  throw new RuntimeException('Query "'. $query .'" failed: '. $mysqli->error);
+                }
+
+                $columnCount = mysqli_num_fields($res);
+
+                // prepare SQLscript for dumping data for each table
+                for ($i = 0; $i < $columnCount; $i ++) {
+                  while ($row = $res->fetch_row()) {
+                    $sqlScript .= "INSERT INTO $table VALUES(";
+                    for ($j = 0; $j < $columnCount; $j ++) {
+                      if (isset($row[$j])) {
+                        $sqlScript .= '"' . addslashes($row[$j]) . '"';
+                      }
+                      else {
+                        $sqlScript .= '""';
+                      }
+                      if ($j < ($columnCount - 1)) {
+                        $sqlScript .= ',';
+                      }
+                    }
+                    $sqlScript .= ");\n";
+                  }
+                }
+                $sqlScript .= "\n";
+              }
+
+              if(empty($tables)) {
+                // Database has no tables: write a header so the ZIP step always finds a dump file
+                $sqlScript = '-- Backup of database "'. DB_NAME .'" created '. date('Y-m-d H:i:s') ."\n-- No tables found in this database\n";
+              }
+
               // Save the SQL script to a backup file
               $fileHandler = fopen(DB_NAME .'.sql', 'w+');
-              $number_of_lines = fwrite($fileHandler, $sqlScript);
+              if($fileHandler === false) {
+                throw new RuntimeException('Cannot open "'. DB_NAME .'.sql" for writing: check the write permissions of the current directory');
+              }
+              $bytes_written = fwrite($fileHandler, $sqlScript);
               fclose($fileHandler);
+              if($bytes_written === false) {
+                throw new RuntimeException('Writing "'. DB_NAME .'.sql" failed (out of disk space?)');
+              }
+
+              // Verify the dump file really exists and is not empty
+              if(!file_exists(DB_NAME .'.sql') || filesize(DB_NAME .'.sql') === 0) {
+                throw new RuntimeException('The dump file "'. DB_NAME .'.sql" is missing or empty although it was written');
+              }
+
+              $bkp_db = true;
+              if(empty($tables)) {
+                $msg_state_db = 'Backup of database done (database "'. DB_NAME .'" contains no tables, only a header was written)';
+              }
+              else {
+                $msg_state_db = 'Backup of database done ('. number_format(filesize(DB_NAME .'.sql')) .' bytes)';
+              }
             }
-            $bkp_db = true;
-            $msg_state_db = 'Backup of database done';
+            catch (Throwable $e) {
+              $bkp_db = false;
+              $msg_state_db = 'Connection or query problem while dumping database "'. DB_NAME .'": '. htmlspecialchars($e->getMessage());
+            }
           }
           else {
             $bkp_db = false;
-            $msg_state_db = 'Error during backup of database, the database credentials are not compelte';
+            $msg_state_db = 'Missing configuration: '. implode(', ', $missing_db_config);
           }
         }
         ?>
         <?php if($bkp_db == true): ?>
-          <p>Created backup of database sucessfully🎉</p>
+          <p>Created backup of database successfully🎉</p>
+          <p><?php echo $msg_state_db; ?></p>
           <p>Compress data in a ZIP archive and prepare for download:</p>
           <a href="<?php echo $url .'?s=3'; ?>" onclick="this.setAttribute('disabled', '')">
             <svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -416,27 +516,53 @@ $url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_D
 
       <?php elseif($state == '3'): ?>
         <?php
-        // create a ZIP arcive with data and database
-        $zip = new ZipArchive;
-        if($zip->open($file_name .'.zip', ZipArchive::CREATE) === TRUE) {
-          // Add files to the zip file
-          $zip->addFile($file_name .'.tar');
-          if(SITE_HAS_DB == true) {
-            $zip->addFile(DB_NAME .'.sql');
-          }
+        // create a ZIP archive with data and database
+        $file_name_zip = $file_name .'.zip';
+        $file_name_tar = $file_name .'.tar';
+        $file_name_sql = defined('DB_NAME') ? DB_NAME .'.sql' : '';
+        $zip_sources_missing = [];
 
-          // All files are added, so close the zip file.
-          $zip->close();
-          $bkp_zip = true;
-          $msg_state_zip = 'Compressing files done';
+        // Verify that all source files exist and are not empty before zipping
+        if(!file_exists($file_name_tar) || filesize($file_name_tar) === 0) {
+          $zip_sources_missing[] = $file_name_tar;
+        }
+        if(SITE_HAS_DB == true && (!file_exists($file_name_sql) || filesize($file_name_sql) === 0)) {
+          $zip_sources_missing[] = $file_name_sql;
+        }
+
+        if(!empty($zip_sources_missing)) {
+          $bkp_zip = false;
+          $msg_state_zip = 'Missing or empty source files: '. implode(', ', $zip_sources_missing) .'. Please repeat the corresponding backup step first.';
         }
         else {
-          $bkp_zip = false;
-          $msg_state_zip = 'Error during compressing files';
+          @unlink($file_name_zip);
+          $zip = new ZipArchive;
+          if($zip->open($file_name_zip, ZipArchive::CREATE | ZipArchive::OVERWRITE) === TRUE) {
+            // Add files to the zip file
+            $zip->addFile($file_name_tar);
+            if(SITE_HAS_DB == true) {
+              $zip->addFile($file_name_sql);
+            }
+
+            // All files are added, so close the zip file.
+            $zip->close();
+            if(filesize($file_name_zip) > 0) {
+              $bkp_zip = true;
+              $msg_state_zip = 'Compressing files done ('. number_format(filesize($file_name_zip)) .' bytes)';
+            }
+            else {
+              $bkp_zip = false;
+              $msg_state_zip = 'The ZIP file "'. $file_name_zip .'" is empty although no error was reported.';
+            }
+          }
+          else {
+            $bkp_zip = false;
+            $msg_state_zip = 'Cannot create "'. $file_name_zip .'". ZipArchive status code: '. $zip->getStatusString() .' (check write permissions and available disk space)';
+          }
         }
         ?>
         <?php if($bkp_zip == true): ?>
-          <p>Created ZIP archive sucessfully🎉</p>
+          <p>Created ZIP archive successfully🎉</p>
           <a href="<?php echo $file_name .'.zip'; ?>" target="_blank">Download ZIP [<?php echo number_format((filesize($file_name .'.zip') / pow(1024, 2)), 0, '.', "'"); ?> MB]</a>
           <p>Delete backup from server:</p>
           <a href="<?php echo $url .'?s=4'; ?>" onclick="this.setAttribute('disabled', '')">
@@ -452,32 +578,42 @@ $url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_D
       <?php elseif($state == '4'): ?>
         <?php
         // cleanup created files
-        if(unlink($file_name .'.zip')): ?>
-          <?php if(unlink($file_name .'.tar')): ?>
-            <?php if(SITE_HAS_DB == true && unlink(DB_NAME .'.sql')): ?>
-              <p>Files and database deleted from server</p>
-              <a href="https://<?php echo SITE_URL; ?>/">Show website <?php echo SITE_URL; ?></a>
-            <?php elseif(SITE_HAS_DB == false): ?>
-              <p>Files deleted from server</p>
-              <a href="https://<?php echo SITE_URL; ?>/">Show website <?php echo SITE_URL; ?></a>
-            <?php else: ?>
-              <p>Error during deleting backup database, please check manually!</p>
-            <?php endif; ?>
+        $cleanup_files = [
+          $file_name .'.zip',
+          $file_name .'.tar'
+        ];
+        if(SITE_HAS_DB == true && defined('DB_NAME')) {
+          $cleanup_files[] = DB_NAME .'.sql';
+        }
+
+        $cleanup_errors = [];
+        foreach($cleanup_files as $cleanup_file) {
+          if(file_exists($cleanup_file)) {
+            if(!@unlink($cleanup_file)) {
+              $last_error = error_get_last();
+              $cleanup_errors[] = $cleanup_file .' ('. ($last_error ? $last_error['message'] : 'unknown error') .')';
+            }
+          }
+        }
+
+        // cleanup log files from all steps (old and new file names)
+        $log_files = ['error_tar', 'index_tar.txt', 'error_tar.log', 'error_mysqldump', 'error_mysqldump.log', 'error_mysqldump_stderr.log'];
+        foreach($log_files as $log_file) {
+          if(file_exists($log_file)) {
+            @unlink($log_file);
+          }
+        }
+
+        if(empty($cleanup_errors)): ?>
+          <?php if(SITE_HAS_DB == true): ?>
+            <p>Files and database dump deleted from server</p>
           <?php else: ?>
-            <p>Error during deleting backup files, please check manually!</p>
+            <p>Files deleted from server</p>
           <?php endif; ?>
+          <a href="https://<?php echo SITE_URL; ?>/">Show website <?php echo SITE_URL; ?></a>
         <?php else: ?>
-          <p>Error during deleting ZIP-File, please check manually!</p>
+          <p>Error during deleting files, please check manually:<br><?php echo implode('<br>', array_map('htmlspecialchars', $cleanup_errors)); ?></p>
         <?php endif; ?>
-        <?php
-        // cleanup log files
-        if(file_exists('error_tar')) {
-          unlink('error_tar');
-        }
-        if(file_exists('error_mysqldump')) {
-          unlink('error_mysqldump');
-        }
-        ?>
 
       <?php endif; ?>
     <?php endif; ?>
