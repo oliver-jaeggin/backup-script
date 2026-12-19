@@ -1,33 +1,61 @@
 # Backup Script
-Execute and download a backpu from an applikation directly in the browser
+
+Create and download a backup of your website or application directly in the browser.
 
 ## Features
-- Creates a archive of all files of an application
-- Creates a database dump
-- Download all data as a ZIP file to store localy
-- Lightweight script and easy setup
+
+- Creates a TAR archive of all files in the document root
+- Creates a dump of the database (MySQL/MariaDB) if one is configured
+- Combines both files into a ZIP archive and offers it for download
+- Password protected: every action requires login, backups are not accessible directly
+- The directory of the script itself (including its configuration) is excluded from the backup
+- Uses shell commands (`tar`, `mysqldump`/`mariadb-dump`) when available, otherwise pure PHP (`PharData`, `mysqli`)
+- Lightweight single file script and easy setup
+
+## Requirements
+
+- PHP 8.0 or newer, with the `mysqli` extension (only needed when you use a database)
+- Apache or LiteSpeed: the script creates a `.htaccess` file that blocks direct access to its configuration and backup files. Without `.htaccess` support the backup files are still protected by random names, but you should secure the directory yourself
+- The `exec()` function enabled in PHP (recommended, see note below)
 
 ## Installation
-1. Downlaod the repository.
-2. Upload the ZIP file into the root folder of your application
-3. Extract the archive and rename the folder to `backup-script`.
 
-> The script works aswell if you upload it in a subfolder of, but it's recommended to upload directly in your root folder.
+1. Download the repository.
+2. Extract the archive on your computer and rename the extracted folder to `backup-script`.
+3. Upload the folder into the root folder of your application.
 
-4. Start the setup using your `your-domain.tld/backup-script`. If you uploaded it in a subfolder, so complete the path in the url with the subfolders as example `your-domain.tld/my/subfolders/backup-script`.
-5. Setup the configuration which is explained in the next chapter
+> The script works as well if you place it in a subfolder, for example `your-domain.tld/my/subfolder/backup-script`.
+
+4. Start the setup by opening `your-domain.tld/backup-script` in your browser. If you uploaded it in a subfolder, complete the path accordingly.
 
 ## Configuration
-First time you call the backup script it will be created a configuration file. The script detects if it's possible use shell commands or if your server doesn't allow shell access.
 
-> Note the performance is much better using shell commands. If your webhosting offers access please activate `shell_exec` in your php.ini before starting the configuration.
+The first time you open the script, a setup form is shown. You need to provide:
 
-For simply applications you just have to provide a name which will be used to name the archive files. If your application uses a database you need to fillup the database credentials.
+- **Site name**: used for the backup file names (letters, digits, `-` and `_`, max. 40 characters)
+- **Password**: at least 12 characters, required for every login and download. It is stored as a hash in `config.php`
+- **Database credentials** (optional): database name, user, password and host. The host may include a port, e.g. `localhost:3307`
+
+The setup creates the `config.php` file with mode `0600`. Keep this file private: it contains the password hash and, if configured, the database password in plain text. Delete `config.php` to run the setup again. Configurations created by older versions of this script are detected and must be recreated.
+
+> Note: the performance is much better using shell commands. If your webhosting offers access please enable the `exec()` function in your PHP settings before starting the configuration. The available tools (`tar`, `mysqldump`/`mariadb-dump`) and the database server type are detected automatically before every backup.
 
 ## Create a backup
-If the configurations is done you will be forwarded to create the first backup. To start again just call the backup script like `your-domain.tld/backup-script` and follow the steps.
 
-1. Step - Create a .tar archive of all files of your application
-2. Step - Create a dump of the database if your application uses a database
-3. Step - Create a ZIP archive of this two files
-4. Step - Provide a download link and a button to delete the files from the server
+After the setup you are logged in and can create the first backup. To start a new backup just call the script again, e.g. `your-domain.tld/backup-script`.
+
+1. **Step 1 – Files**: creates a TAR archive of all files in the document root
+2. **Step 2 – Database**: creates a dump of the database (skipped when no database is configured)
+3. **Step 3 – ZIP**: combines the files into a ZIP archive
+4. **Step 4 – Download**: provides the download link and deletes all files from the server afterwards
+
+The login expires after 30 minutes of inactivity. If you abandon a backup before step 4, the leftover files are removed automatically when you complete the next backup.
+
+## Security
+
+- Every action requires login; the password is stored as a bcrypt hash, never in plain text
+- All requests that change something are POST requests protected by a CSRF token
+- Backup files get a random name and can only be downloaded through the script after login
+- A generated `.htaccess` blocks direct access to `config.php`, backups, log and credential files
+- Database credentials are passed to `mysqldump`/`mariadb-dump` in a temporary option file, never on the command line
+- The script's own directory is excluded from the file archive, so `config.php` is never part of a backup

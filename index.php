@@ -1,198 +1,711 @@
 <?php
-$state = isset($_GET['s']) ? $_GET['s'] : '0';
-file_exists('config.php') ? include('config.php') : '';
-$config = defined('CONFIG') ? CONFIG : false;
-$file_name = defined('SITE_NAME') ? date('ymd') .'_bkp_'. SITE_NAME : '';
-$url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_DIR .'/index.php' : '';
+/**
+ * Backup script: creates an archive of all files and a database dump and offers it as ZIP download.
+ *
+ * Security notes:
+ * - Every action needs a login. The password is set during the setup and stored as hash in config.php.
+ * - Every action that changes something is a POST request protected by a CSRF token.
+ * - Backup files get a random name and are only downloadable through this script after login.
+ * - A .htaccess file blocks direct access to config.php, backups and log files.
+ * - The directory of this script is excluded from the file backup, so config.php
+ *   (which contains the database password) is never part of an archive.
+ */
+
+const CONFIG_FILE = __DIR__ . '/config.php';
+const SESSION_IDLE_TIMEOUT = 1800; // seconds
+const MIN_PASSWORD_LENGTH = 12;
+
+// tar and the database dump can run for several minutes: raise PHP's time
+// limit. The @ suppresses the warning on hosts where set_time_limit() is restricted.
+@set_time_limit(300);
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/** Escape a value for HTML output */
+function h($value): string {
+  return htmlspecialchars((string) $value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+}
+
+/** Read a string value from $_POST, ignoring arrays and other types */
+function post_value(string $key, bool $trim = true): string {
+  if(!isset($_POST[$key]) || !is_string($_POST[$key])) {
+    return '';
+  }
+  return $trim ? trim($_POST[$key]) : $_POST[$key];
+}
+
+function has_control_chars(string $value): bool {
+  return preg_match('/[\x00-\x1F\x7F]/', $value) === 1;
+}
+
+function csrf_token(): string {
+  if(empty($_SESSION['csrf']) || !is_string($_SESSION['csrf'])) {
+    $_SESSION['csrf'] = bin2hex(random_bytes(32));
+  }
+  return $_SESSION['csrf'];
+}
+
+function csrf_valid(): bool {
+  $token = post_value('csrf');
+  return $token !== '' && hash_equals(csrf_token(), $token);
+}
+
+function csrf_field(): string {
+  return '<input type="hidden" name="csrf" value="'. h(csrf_token()) .'">';
+}
+
+/** Post/Redirect/Get: reload the script with a plain GET request */
+function redirect_self(): void {
+  header('Location: index.php', true, 303);
+  exit;
+}
+
+/** Check on the server whether shell commands can be executed */
+/**
+ * Check on the server whether shell commands can be executed with exec().
+ * Only exec() is needed; a test command is run because a callable exec() does not guarantee a working shell.
+ * Returns [bool available, string reason if not available]
+ */
+function shell_status(): array {
+  // PHP 8 removes disabled functions completely, PHP 7 keeps them callable but listed in disable_functions
+  $disabled_functions = array_map('strtolower', array_map('trim', explode(',', (string) ini_get('disable_functions'))));
+  if(!function_exists('exec') || !is_callable('exec') || in_array('exec', $disabled_functions, true)) {
+    return [false, 'The PHP function exec() is disabled (disable_functions). Enable exec() in the PHP settings of your hosting to use the faster shell commands.'];
+  }
+  $output = [];
+  $exit_code = -1;
+  @exec('echo bkp_shell_ok 2>&1', $output, $exit_code);
+  if($exit_code !== 0 || trim(implode('', $output)) !== 'bkp_shell_ok') {
+    return [false, 'exec() is enabled, but running a test command failed (exit code '. (int) $exit_code .').'];
+  }
+  return [true, ''];
+}
+
+/**
+ * Find the absolute path of the first available program.
+ * The PATH of PHP processes (e.g. LiteSpeed LSAPI) is often incomplete, so the usual directories are added.
+ */
+function find_binary(array $names): string {
+  foreach($names as $name) {
+    $output = [];
+    $exit_code = -1;
+    @exec('PATH=/usr/local/bin:/usr/bin:/bin:"$PATH"; command -v '. escapeshellarg($name) .' 2>/dev/null', $output, $exit_code);
+    $path = isset($output[0]) ? trim($output[0]) : '';
+    if($exit_code === 0 && $path !== '' && $path[0] === '/') {
+      return $path;
+    }
+  }
+  return '';
+}
+
+/** Check whether a tar binary is GNU tar (needed for --index-file) */
+function is_gnu_tar(string $tar_bin): bool {
+  $output = [];
+  $exit_code = -1;
+  @exec(escapeshellarg($tar_bin) .' --version 2>&1', $output, $exit_code);
+  return $exit_code === 0 && stripos(implode("\n", $output), 'GNU tar') !== false;
+}
+
+/**
+ * Detect whether the database server runs MariaDB or MySQL.
+ * Returns ['type' => 'mariadb'|'mysql'|'', 'version' => string, 'error' => string]
+ */
+function detect_db_server(string $host, string $user, string $password, string $name): array {
+  if(!class_exists('mysqli')) {
+    return ['type' => '', 'version' => '', 'error' => 'The PHP extension mysqli is not available.'];
+  }
+  // Optional port in the host name, e.g. "localhost:3307"
+  $port = null;
+  if(preg_match('/^(.+):(\d{1,5})$/', $host, $matches)) {
+    $host = $matches[1];
+    $port = (int) $matches[2];
+  }
+
+  // Report errors as return values instead of exceptions to show the real reason
+  mysqli_report(MYSQLI_REPORT_OFF);
+  try {
+    $db = mysqli_init();
+    $db->options(MYSQLI_OPT_CONNECT_TIMEOUT, 5);
+    if(!@$db->real_connect($host, $user, $password, $name, $port)) {
+      return ['type' => '', 'version' => '', 'error' => 'Connection failed: '. (mysqli_connect_error() ?: 'unknown error')];
+    }
+    $version_info = (string) $db->server_info;
+    $version = $version_info;
+    $res = $db->query('SELECT VERSION(), @@version_comment');
+    if($res !== false) {
+      $row = $res->fetch_row();
+      $version = (string) $row[0];
+      $version_info .= ' '. $row[0] .' '. $row[1];
+      $res->free();
+    }
+    $db->close();
+    return [
+      'type'    => stripos($version_info, 'mariadb') !== false ? 'mariadb' : 'mysql',
+      'version' => $version,
+      'error'   => '',
+    ];
+  }
+  catch(Throwable $e) {
+    return ['type' => '', 'version' => '', 'error' => $e->getMessage()];
+  }
+  finally {
+    // Same behaviour on all PHP versions (default since PHP 8.1): errors throw exceptions
+    mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
+  }
+}
+
+/** Create a .htaccess that blocks direct access to config, backups and logs (Apache/LiteSpeed) */
+function ensure_htaccess(): bool {
+  $file = __DIR__ . '/.htaccess';
+  if(is_file($file)) {
+    return true;
+  }
+  $rules = <<<'HTACCESS'
+# Created by the backup script: block direct access to configuration, backups and log files
+<FilesMatch "(^config\.php|\.(tar|sql|zip|log|txt|cnf))$">
+  <IfModule mod_authz_core.c>
+    Require all denied
+  </IfModule>
+  <IfModule !mod_authz_core.c>
+    Order allow,deny
+    Deny from all
+  </IfModule>
+</FilesMatch>
+
+HTACCESS;
+  return file_put_contents($file, $rules, LOCK_EX) !== false;
+}
+
+/** Paths of the backup in progress (stored in the session), or null if there is none */
+function backup_paths(): ?array {
+  $base = $_SESSION['bkp_base'] ?? '';
+  if(!is_string($base) || !preg_match('/^\d{6}_bkp_[A-Za-z0-9_-]+_[a-f0-9]{32}$/', $base)) {
+    return null;
+  }
+  $path = __DIR__ . '/' . $base;
+  return [
+    'base'     => $path,
+    'tar'      => $path . '.tar',
+    'sql'      => $path . '.sql',
+    'zip'      => $path . '.zip',
+    // Name shown to the user on download, without the random token
+    'download' => substr($base, 0, -33),
+  ];
+}
+
+/**
+ * Path of the script's own directory relative to SITE_BASE_DIR, or '' if the
+ * script does not live inside the backed-up directory. Used to keep config.php
+ * (which contains the database password) out of the backups.
+ */
+function script_dir_relative(): string {
+  $base_dir = rtrim(SITE_BASE_DIR, '/');
+  $script_dir = realpath(__DIR__);
+  if($base_dir === '' || $script_dir === false || !str_starts_with($script_dir, $base_dir . '/')) {
+    return '';
+  }
+  return substr($script_dir, strlen($base_dir) + 1);
+}
+
+/** Delete the files of a backup, returns a list of errors */
+function remove_backup_files(array $files): array {
+  $errors = [];
+  foreach(array_unique($files) as $file) {
+    if(is_file($file) && !@unlink($file)) {
+      $last_error = error_get_last();
+      $errors[] = basename($file) .' ('. ($last_error ? $last_error['message'] : 'unknown error') .')';
+    }
+  }
+  return $errors;
+}
+
+/** Quote a value for a MySQL/MariaDB option file */
+function option_file_value(string $value): string {
+  // Inside double quotes the backslash is the escape character, so backslashes
+  // and double quotes must both be escaped (backslashes first, then quotes)
+  return '"'. str_replace(['\\', '"'], ['\\\\', '\"'], $value) .'"';
+}
+
+function spinner_icon(): string {
+  return '<svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M17.5 9.16675C17.279 9.16675 17.067 9.25455 16.9108 9.41083C16.7545 9.56711 16.6667 9.77907 16.6667 10.0001C16.6766 11.5609 16.1419 13.0764 15.1547 14.2855C14.1675 15.4945 12.7896 16.3215 11.2583 16.6239C9.72702 16.9264 8.13817 16.6854 6.76544 15.9424C5.39271 15.1994 4.32203 14.0011 3.73779 12.5536C3.15356 11.1062 3.09235 9.50034 3.56471 8.01264C4.03706 6.52494 5.01342 5.24853 6.32561 4.40323C7.6378 3.55793 9.20369 3.19668 10.7536 3.38167C12.3035 3.56667 13.7403 4.28635 14.8167 5.41675H12.8167C12.5957 5.41675 12.3837 5.50455 12.2274 5.66083C12.0712 5.81711 11.9834 6.02907 11.9834 6.25008C11.9834 6.47109 12.0712 6.68306 12.2274 6.83934C12.3837 6.99562 12.5957 7.08341 12.8167 7.08341H16.5917C16.8127 7.08341 17.0247 6.99562 17.1809 6.83934C17.3372 6.68306 17.425 6.47109 17.425 6.25008V2.50008C17.425 2.27907 17.3372 2.06711 17.1809 1.91083C17.0247 1.75455 16.8127 1.66675 16.5917 1.66675C16.3707 1.66675 16.1587 1.75455 16.0024 1.91083C15.8462 2.06711 15.7584 2.27907 15.7584 2.50008V3.97508C14.3706 2.64846 12.5673 1.84171 10.6534 1.69119C8.73943 1.54067 6.83221 2.05562 5.25412 3.14899C3.67603 4.24236 2.52386 5.84709 1.99238 7.69191C1.4609 9.53673 1.5827 11.5085 2.3372 13.2739C3.09169 15.0392 4.43261 16.49 6.13327 17.3808C7.83393 18.2716 9.79002 18.5479 11.6709 18.163C13.5518 17.778 15.242 16.7555 16.456 15.2681C17.6699 13.7808 18.3331 11.9199 18.3334 10.0001C18.3334 9.77907 18.2456 9.56711 18.0893 9.41083C17.933 9.25455 17.721 9.16675 17.5 9.16675Z" fill="currentColor"/></svg>';
+}
+
+/** Button that starts a backup step as CSRF protected POST request */
+function step_button(string $step, string $label): string {
+  return '<form method="POST" action="index.php" onsubmit="this.querySelector(\'button\').disabled = true">'
+    . csrf_field()
+    . '<input type="hidden" name="action" value="step">'
+    . '<input type="hidden" name="step" value="'. h($step) .'">'
+    . '<button type="submit">'. spinner_icon() .'<span>'. h($label) .'</span></button>'
+    . '</form>';
+}
+
+// ---------------------------------------------------------------------------
+// Session and security headers
+// ---------------------------------------------------------------------------
+
+$https = !empty($_SERVER['HTTPS']) && strtolower((string) $_SERVER['HTTPS']) !== 'off';
+$cookie_path = rtrim(str_replace('\\', '/', dirname((string) ($_SERVER['SCRIPT_NAME'] ?? '/'))), '/') . '/';
+
+ini_set('session.use_strict_mode', '1');
+ini_set('session.use_only_cookies', '1');
+session_name('bkp_session');
+session_set_cookie_params([
+  'lifetime' => 0,
+  'path'     => $cookie_path,
+  'secure'   => $https,
+  'httponly' => true,
+  'samesite' => 'Strict',
+]);
+session_start();
+
+header('X-Frame-Options: DENY');
+header("Content-Security-Policy: frame-ancestors 'none'");
+header('X-Content-Type-Options: nosniff');
+header('Referrer-Policy: no-referrer');
+header('Cache-Control: no-store, max-age=0');
+
+// ---------------------------------------------------------------------------
+// Configuration and authentication
+// ---------------------------------------------------------------------------
+
+if(is_file(CONFIG_FILE)) {
+  include CONFIG_FILE;
+}
+$config = defined('CONFIG') && CONFIG == true;
+// Configurations of older versions have no password: they must be recreated
+$config_outdated = $config && !defined('ADMIN_PASSWORD_HASH');
+// Bind the login to the current password: a new setup invalidates existing sessions
+$auth_fingerprint = defined('ADMIN_PASSWORD_HASH') ? hash('sha256', ADMIN_PASSWORD_HASH) : '';
+
+$authenticated = $config && !$config_outdated
+  && isset($_SESSION['auth']) && is_string($_SESSION['auth'])
+  && hash_equals($auth_fingerprint, $_SESSION['auth']);
+
+if($authenticated && (time() - (int) ($_SESSION['last_activity'] ?? 0)) > SESSION_IDLE_TIMEOUT) {
+  unset($_SESSION['auth']);
+  $authenticated = false;
+}
+if($authenticated) {
+  $_SESSION['last_activity'] = time();
+}
+
+$action = ($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' ? post_value('action') : '';
+$notice = '';
+$login_error = '';
+
+// Login
+if($config && !$config_outdated && !$authenticated && $action === 'login') {
+  if(!csrf_valid()) {
+    $login_error = 'Your session has expired, please try again.';
+  }
+  elseif(password_verify(post_value('password', false), ADMIN_PASSWORD_HASH)) {
+    session_regenerate_id(true);
+    $_SESSION['auth'] = $auth_fingerprint;
+    $_SESSION['last_activity'] = time();
+    redirect_self();
+  }
+  else {
+    // Slow down brute force attempts
+    sleep(2);
+    $login_error = 'Wrong password.';
+  }
+}
+
+// Logout
+if($authenticated && $action === 'logout' && csrf_valid()) {
+  $_SESSION = [];
+  session_destroy();
+  redirect_self();
+}
+
+// ---------------------------------------------------------------------------
+// Setup
+// ---------------------------------------------------------------------------
+
+$setup_errors = [];
+$setup_done = false;
+$setup_has_db = false;
+$db_type = 'mysql';
+$db_detect_msg = '';
+$htaccess_ok = true;
+
+if(!$config && $action === 'setup') {
+  if(!csrf_valid()) {
+    $setup_errors[] = 'Your session has expired, please submit the form again.';
+  }
+
+  $site_name = post_value('site-name');
+  $admin_password = post_value('admin-password', false);
+  $admin_password_confirm = post_value('admin-password-confirm', false);
+  $setup_has_db = post_value('site-db') === 'true';
+  $site_db_name = post_value('site-db-name');
+  $site_db_user = post_value('site-db-user');
+  $site_db_psw = post_value('site-db-psw', false);
+  $site_db_host = post_value('site-db-host');
+  $site_base_dir = realpath((string) ($_SERVER['DOCUMENT_ROOT'] ?? ''));
+  $site_url = (string) ($_SERVER['HTTP_HOST'] ?? '');
+  // The Host header is sent by the client: only accept a plain host name with optional port
+  if(!preg_match('/^[A-Za-z0-9.-]+(:\d{1,5})?$/', $site_url)) {
+    $site_url = '';
+  }
+
+  if(!preg_match('/^[A-Za-z0-9_-]{1,40}$/', $site_name)) {
+    $setup_errors[] = 'The site name may only contain letters, digits, "-" and "_" (max. 40 characters).';
+  }
+  if(strlen($admin_password) < MIN_PASSWORD_LENGTH) {
+    $setup_errors[] = 'The password must have at least '. MIN_PASSWORD_LENGTH .' characters.';
+  }
+  elseif(!hash_equals($admin_password, $admin_password_confirm)) {
+    $setup_errors[] = 'The passwords do not match.';
+  }
+  if($site_base_dir === false || !is_dir($site_base_dir)) {
+    $setup_errors[] = 'The document root of the website could not be determined.';
+  }
+  if($setup_has_db) {
+    foreach(['Database name' => $site_db_name, 'Database user' => $site_db_user, 'Database hostname' => $site_db_host] as $label => $value) {
+      if($value === '' || has_control_chars($value) || $value[0] === '-') {
+        $setup_errors[] = $label .' is missing or contains invalid characters.';
+      }
+    }
+    if(has_control_chars($site_db_psw)) {
+      $setup_errors[] = 'Database password contains invalid characters.';
+    }
+  }
+
+  // Detect if the database server runs MariaDB or MySQL
+  if(empty($setup_errors) && $setup_has_db) {
+    $db_server = detect_db_server($site_db_host, $site_db_user, $site_db_psw, $site_db_name);
+    if($db_server['type'] !== '') {
+      $db_type = $db_server['type'];
+      $db_detect_msg = '(version '. $db_server['version'] .')';
+    }
+    else {
+      $db_detect_msg = '(could not be detected, MySQL assumed: '. $db_server['error'] .')';
+    }
+  }
+
+  if(empty($setup_errors)) {
+    $password_hash = password_hash($admin_password, PASSWORD_DEFAULT);
+    $values = [
+      // Shell access is detected on the server, never taken from the form.
+      // Informational only: it is detected again before every backup.
+      'SHELL'               => shell_status()[0],
+      'SITE_NAME'           => $site_name,
+      'SITE_HAS_DB'         => $setup_has_db,
+      'SITE_BASE_DIR'       => $site_base_dir,
+      'SITE_URL'            => $site_url,
+      'ADMIN_PASSWORD_HASH' => $password_hash,
+    ];
+    if($setup_has_db) {
+      $values += [
+        'DB_NAME'     => $site_db_name,
+        'DB_USER'     => $site_db_user,
+        'DB_PASSWORD' => $site_db_psw,
+        'DB_HOST'     => $site_db_host,
+        'DB_TYPE'     => $db_type,
+      ];
+    }
+    $values['CONFIG'] = true;
+
+    // var_export() creates valid PHP literals: no user input can break out of the strings
+    $data = "<?php\n// Generated by the backup script on ". date('Y-m-d H:i:s') .". Delete this file to run the setup again.\n";
+    foreach($values as $name => $value) {
+      $data .= 'define('. var_export($name, true) .', '. var_export($value, true) .");\n";
+    }
+
+    // Mode "x" fails if the file already exists (e.g. two setups submitted at the same time)
+    $handle = @fopen(CONFIG_FILE, 'x');
+    if($handle === false) {
+      $setup_errors[] = 'Cannot create "config.php": it already exists or the directory is not writable.';
+    }
+    else {
+      flock($handle, LOCK_EX);
+      $bytes_written = fwrite($handle, $data);
+      flock($handle, LOCK_UN);
+      fclose($handle);
+      if($bytes_written !== strlen($data)) {
+        @unlink(CONFIG_FILE);
+        $setup_errors[] = 'Writing "config.php" failed (out of disk space?).';
+      }
+      else {
+        @chmod(CONFIG_FILE, 0600);
+        $htaccess_ok = ensure_htaccess();
+        // The person who ran the setup is logged in right away
+        session_regenerate_id(true);
+        $_SESSION['auth'] = hash('sha256', $password_hash);
+        $_SESSION['last_activity'] = time();
+        $setup_done = true;
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Backup steps (only after login)
+// ---------------------------------------------------------------------------
+
+$state = '0';
+$paths = null;
+
+if($authenticated) {
+  $htaccess_ok = ensure_htaccess();
+
+  // Download the ZIP archive through PHP: the file itself is not accessible directly
+  if(isset($_GET['download'])) {
+    $paths = backup_paths();
+    if($paths !== null && is_file($paths['zip'])) {
+      session_write_close();
+      while(ob_get_level() > 0) {
+        ob_end_clean();
+      }
+      header('Content-Type: application/zip');
+      header('Content-Disposition: attachment; filename="'. $paths['download'] .'.zip"');
+      header('Content-Length: '. filesize($paths['zip']));
+      readfile($paths['zip']);
+      exit;
+    }
+    http_response_code(404);
+    $notice = 'The backup file was not found. Please create a new backup.';
+  }
+
+  if($action === 'step') {
+    $requested_step = post_value('step');
+    if(!csrf_valid()) {
+      $notice = 'Your session has expired. Please start the backup again.';
+    }
+    elseif(in_array($requested_step, ['1', '2', '3', '4'], true)) {
+      if($requested_step === '1') {
+        // Remove the files of a previous, unfinished backup of this session
+        $previous = backup_paths();
+        if($previous !== null) {
+          remove_backup_files([$previous['tar'], $previous['sql'], $previous['zip']]);
+        }
+        // A random token makes the file names impossible to guess
+        $_SESSION['bkp_base'] = date('ymd') .'_bkp_'. SITE_NAME .'_'. bin2hex(random_bytes(16));
+      }
+      $paths = backup_paths();
+      if($paths === null) {
+        $notice = 'No backup in progress. Please start again with step 1.';
+      }
+      else {
+        $state = $requested_step;
+        if($state === '4') {
+          unset($_SESSION['bkp_base']);
+        }
+      }
+    }
+  }
+}
+
+// Detect shell access, programs and database server live before every backup:
+// settings of the hosting (e.g. exec() enabled later) are taken into account without a new setup
+$shell_status = [false, ''];
+$tar_bin = '';
+$tar_gnu = false;
+$dump_bin = '';
+$db_server = null;
+if($authenticated && in_array($state, ['0', '1', '2'], true)) {
+  $shell_status = shell_status();
+  if($shell_status[0] && $state !== '2') {
+    $tar_bin = find_binary(['tar']);
+    $tar_gnu = $tar_bin !== '' && is_gnu_tar($tar_bin);
+  }
+  if(SITE_HAS_DB == true && $state !== '1') {
+    $db_server = detect_db_server(DB_HOST, DB_USER, DB_PASSWORD, DB_NAME);
+    $db_type_live = $db_server['type'] !== '' ? $db_server['type'] : (defined('DB_TYPE') ? DB_TYPE : 'mysql');
+    if($shell_status[0]) {
+      // mysqldump is deprecated on MariaDB: prefer the program matching the server, fall back to the other one
+      $dump_bin = find_binary($db_type_live === 'mariadb' ? ['mariadb-dump', 'mysqldump'] : ['mysqldump', 'mariadb-dump']);
+    }
+  }
+}
+
+// Make sure the CSRF token exists, then release the session lock for the long running steps
+csrf_token();
+session_write_close();
 ?>
 <!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta http-equiv="X-UA-Compatible" content="IE=edge">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Create a backup of "<?php echo defined('SITE_NAME') ? SITE_NAME : ''; ?>"</title>
-</head>
-<style>
-  body {
-    background-color: #F1F1F1;
-    font-family:'Courier New', Courier, monospace;
-    color: #363636;
-  }
-  body > div {
-    max-width: 400px;
-    width: 100%;
-    margin: 10vh auto;
-    text-align: center;
-  }
-  i {
-    font-size: 0.8rem;
-  }
-  a, button {
-    display: flex;
-    justify-content: center;
-    align-content: center;
-    gap: 12px;
-    width: 100%;
-    box-sizing: border-box;
-    padding: 1rem;
-    margin: 2rem 0;
-    background-color: #5C0BB3;
-    color: #F1F1F1;
-    font-family: 'Courier New', Courier, monospace;
-    font-size: 1rem;
-    text-decoration: none;
-    border: 2px solid #5C0BB3;
-    cursor: pointer;
-  }
-  a:hover, button:hover {
-    background-color: #D6C4FF;
-    color: #5C0BB3;
-  }
-  a svg, button svg {
-    visibility: hidden;
-    margin-left: -30px;
-  }
-  a[disabled], button:disabled {
-    background-color: grey;
-    border-color: grey;
-    color: #363636;
-    opacity: 0.7;
-    cursor: not-allowed;
-  }
-  a[disabled] svg, button:disabled svg {
-    visibility: visible;
-    animation: 3s linear 0s infinite normal spinning-button;
-  }
-  pre {
-    padding: 0.2rem 0.4rem;
-    background-color: lightgray;
-    border-radius: 0.2rem;
-    font-size: 12px;
-    white-space: break-spaces;
+  <meta name="robots" content="noindex, nofollow">
+  <title>Create a backup of "<?= h(defined('SITE_NAME') ? SITE_NAME : ''); ?>"</title>
+  <style>
+    body {
+      background-color: #F1F1F1;
+      font-family:'Courier New', Courier, monospace;
+      color: #363636;
+    }
+    body > div {
+      max-width: 400px;
+      width: 100%;
+      margin: 10vh auto;
+      text-align: center;
+    }
+    i {
+      font-size: 0.8rem;
+    }
+    a, button {
+      display: flex;
+      justify-content: center;
+      align-content: center;
+      gap: 12px;
+      width: 100%;
+      box-sizing: border-box;
+      padding: 1rem;
+      margin: 2rem 0;
+      background-color: #5C0BB3;
+      color: #F1F1F1;
+      font-family: 'Courier New', Courier, monospace;
+      font-size: 1rem;
+      text-decoration: none;
+      border: 2px solid #5C0BB3;
+      cursor: pointer;
+    }
+    a:hover, button:hover {
+      background-color: #D6C4FF;
+      color: #5C0BB3;
+    }
+    a svg, button svg {
+      visibility: hidden;
+      margin-left: -30px;
+    }
+    a[disabled], button:disabled {
+      background-color: grey;
+      border-color: grey;
+      color: #363636;
+      opacity: 0.7;
+      cursor: not-allowed;
+    }
+    a[disabled] svg, button:disabled svg {
+      visibility: visible;
+      animation: 3s linear 0s infinite normal spinning-button;
+    }
+    pre {
+      padding: 0.2rem 0.4rem;
+      background-color: lightgray;
+      border-radius: 0.2rem;
+      font-size: 12px;
+      white-space: break-spaces;
 
-  }
-  @keyframes spinning-button {
-    from {
-      transform: rotate(0deg);
     }
-    to {
-      transform: rotate(360deg);
-    }
-  }
-  form {
-    text-align: left;
-  }
-  fieldset {
-    display: none;
-    padding: 0;
-    border: none;
-  }
-  fieldset[data-show="is-toggled"] {
-    display: block;
-  }
-  fieldset > div[data-show="is-toggled"] {
-    display: none;
-  }
-  label {
-    display: block;
-    width: 100%;
-    margin-bottom: 2rem;
-  }
-  input {
-    font-size: 1rem;
-  }
-  input:not([type="checkbox"]) {
-    width: 100%;
-    padding: 0.5rem;
-    box-sizing: border-box;
-  }
-</style>
-<script>
-  function toggleDbFields(el, required ='') {
-    dbFields = el.parentElement.nextElementSibling.querySelectorAll('input[type="text"]');
-    if(dbFields && required > '') {
-      dbFields.forEach((inputFields) => {
-        inputFields.setAttribute('required', '');
-      });
-    }
-    else if(dbFields && required == '') {
-      dbFields.forEach((inputFields) => {
-        inputFields.removeAttribute('required');
-      });
-    }
-  }
-  function toggleForm(id) {
-    let elId = document.querySelector('#' + id);
-    let toggleField = elId.parentElement.nextElementSibling;
-    if(elId.checked) {
-      toggleField.setAttribute('data-show', 'is-toggled');
-      if(id == 'site-db') {
-        toggleDbFields(elId, 'required')
+    @keyframes spinning-button {
+      from {
+        transform: rotate(0deg);
+      }
+      to {
+        transform: rotate(360deg);
       }
     }
-    else {
-      toggleField.setAttribute('data-show', '');
-      if(id == 'site-db') {
-        toggleDbFields(elId)
+    form {
+      text-align: left;
+    }
+    fieldset {
+      display: none;
+      padding: 0;
+      border: none;
+    }
+    fieldset[data-show="is-toggled"] {
+      display: block;
+    }
+    fieldset > div[data-show="is-toggled"] {
+      display: none;
+    }
+    label {
+      display: block;
+      width: 100%;
+      margin-bottom: 2rem;
+    }
+    input {
+      font-size: 1rem;
+    }
+    input:not([type="checkbox"]) {
+      width: 100%;
+      padding: 0.5rem;
+      box-sizing: border-box;
+    }
+    .error {
+      color: #B00020;
+    }
+    .logout button {
+      padding: 0.4rem;
+      font-size: 0.8rem;
+      background-color: transparent;
+      color: #5C0BB3;
+    }
+  </style>
+  <script>
+    function toggleDbFields(el, required ='') {
+      let dbFields = el.parentElement.nextElementSibling.querySelectorAll('input[type="text"]');
+      if(dbFields && required > '') {
+        dbFields.forEach((inputFields) => {
+          inputFields.setAttribute('required', '');
+        });
+      }
+      else if(dbFields && required == '') {
+        dbFields.forEach((inputFields) => {
+          inputFields.removeAttribute('required');
+        });
       }
     }
-  }
-</script>
-<body>  
+    function toggleForm(id) {
+      let elId = document.querySelector('#' + id);
+      let toggleField = elId.parentElement.nextElementSibling;
+      if(elId.checked) {
+        toggleField.setAttribute('data-show', 'is-toggled');
+        if(id == 'site-db') {
+          toggleDbFields(elId, 'required')
+        }
+      }
+      else {
+        toggleField.setAttribute('data-show', '');
+        if(id == 'site-db') {
+          toggleDbFields(elId)
+        }
+      }
+    }
+  </script>
+</head>
+<body>
   <div>
-    <?php if($config == false): ?>
+    <?php if(!$htaccess_ok): ?>
+      <p class="error">Warning: the file ".htaccess" could not be created. Backups and config.php may be accessible directly. Please check the write permissions.</p>
+    <?php endif; ?>
+
+    <?php if(!$config): ?>
       <h1>Configuration Backup Script</h1>
       <!-- Setup the configuration if doesn't already exists -->
-      <?php
-      $shell = isset($_POST['shell']) ? $_POST['shell'] : false;
-      $site_name = isset($_POST['site-name']) ? addslashes($_POST['site-name']) : '';
-      $site_db = isset($_POST['site-db']) ? $_POST['site-db'] : '';
-      $site_db_name = isset($_POST['site-db-name']) ? addslashes($_POST['site-db-name']) : '';
-      $site_db_user = isset($_POST['site-db-user']) ? addslashes($_POST['site-db-user']) : '';
-      $site_db_psw = isset($_POST['site-db-psw']) ? addslashes($_POST['site-db-psw']) : '';
-      $site_db_host = isset($_POST['site-db-host']) ? addslashes($_POST['site-db-host']) : '';
-      $site_base_dir = isset($_SERVER['DOCUMENT_ROOT']) ? $_SERVER['DOCUMENT_ROOT'] : '';
-      $site_dir = isset($_SERVER['SCRIPT_NAME']) ? substr($_SERVER['SCRIPT_NAME'], 0, -10) : '';
-      $site_url = isset($_SERVER['HTTP_HOST']) ? $_SERVER['HTTP_HOST'] : '';
-
-      if($site_name > '' && $site_dir && $site_url):
-        ?>
-        <?php
-        $file_config = $site_base_dir . $site_dir . '/config.php';
-        $handle = fopen($file_config, 'a');
-        $data = 
-          "<?php\n## Basic configuration\ndefine('SHELL', '". $shell ."');\ndefine('SITE_NAME', '". $site_name ."');\ndefine('SITE_HAS_DB', '". $site_db ."');\ndefine('SITE_BASE_DIR', '". $site_base_dir ."');\ndefine('SITE_DIR', '". $site_dir ."');\ndefine('SITE_URL', '". $site_url ."');\n##";
-        fwrite($handle, $data);
-        if($site_db == 'true') {
-          $data = "\n## Configuration database\ndefine('DB_NAME', '". $site_db_name ."');\ndefine('DB_USER', '". $site_db_user ."');\ndefine('DB_PASSWORD', '". $site_db_psw ."');\ndefine('DB_HOST', '". $site_db_host ."');\n##";
-          fwrite($handle, $data);
-        }
-        $config = true;
-        $data = "\ndefine('CONFIG', '". $config ."');";
-        fwrite($handle, $data);
-        fclose($handle);
-        ?>
-        <p>Setup configuration sucessfully</p>
-        <a href="<?php echo $url .'?s=0'; ?>" onclick="window.location.reload()">Start your first backup</a>
+      <?php if($setup_done): ?>
+        <p>Setup configuration successfully</p>
+        <?php if($setup_has_db): ?>
+          <p>Database server detected: <?= $db_type == 'mariadb' ? 'MariaDB' : 'MySQL'; ?> <?= h($db_detect_msg); ?></p>
+        <?php endif; ?>
+        <a href="index.php">Start your first backup</a>
 
       <?php else: ?>
+        <?php foreach($setup_errors as $setup_error): ?>
+          <p class="error"><?= h($setup_error); ?></p>
+        <?php endforeach; ?>
         <form action="index.php" method="POST">
-          <?php
-          ini_set('max_execution_time', '300');
-          ini_set('set_time_limit', '0');
-          if(is_callable('shell_exec') && false === stripos(ini_get('disable_functions'), 'shell_exec')) {
-            $shell_access = true;
-          }
-          else {
-            $shell_access = false;
-          }
-          ?>
-          <input type="hidden" name="shell" id="shell" value="<?php echo $shell_access; ?>">
+          <?= csrf_field(); ?>
+          <input type="hidden" name="action" value="setup">
           <label for="site-name">
             <p>Name of you site</p>
-            <input type="text" name="site-name" id="site-name" required>
-            <p><i>The name will be used for the backups file name. Enter a short name usign only alphabetic charactes.</i></p>
+            <input type="text" name="site-name" id="site-name" pattern="[A-Za-z0-9_\-]{1,40}" maxlength="40" required value="<?= h(post_value('site-name')); ?>">
+            <p><i>The name will be used for the backups file name. Enter a short name using only letters, digits, "-" and "_".</i></p>
+          </label>
+          <label for="admin-password">
+            <p>Password for this backup script</p>
+            <input type="password" name="admin-password" id="admin-password" minlength="<?= MIN_PASSWORD_LENGTH; ?>" autocomplete="new-password" required>
+            <p><i>At least <?= MIN_PASSWORD_LENGTH; ?> characters. Needed every time you create a backup.</i></p>
+          </label>
+          <label for="admin-password-confirm">
+            <p>Repeat password</p>
+            <input type="password" name="admin-password-confirm" id="admin-password-confirm" minlength="<?= MIN_PASSWORD_LENGTH; ?>" autocomplete="new-password" required>
           </label>
           <label for="site-db">
             <input type="checkbox" name="site-db" id="site-db" value="true" onchange="toggleForm('site-db')">
@@ -210,7 +723,7 @@ $url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_D
               </label>
               <label for="site-db-psw">
                 <p>Database password</p>
-                <input type="text" name="site-db-psw" id="site-db-psw">
+                <input type="password" name="site-db-psw" id="site-db-psw" autocomplete="off">
               </label>
               <label for="site-db-host">
                 <p>Database hostname</p>
@@ -222,232 +735,441 @@ $url = defined('SITE_URL') && defined('SITE_DIR') ? 'http://'. SITE_URL . SITE_D
           <button type="submit">
             <span>Save configuration</span>
           </button>
-        </form>      
+        </form>
       <?php endif; ?>
 
-    <?php elseif($config == true): ?>
-      <h1>Create a backup (step <?php echo $state; ?>)</h1>
-      <?php if($state == '0'): ?>
-        <p>Create backup for website "<?php echo SITE_NAME; ?>".</p>
-        <p>Ceate backup of all files in directory:</p>
-        <pre><?php echo SITE_BASE_DIR; ?></pre>
-        <a href="<?php echo $url .'?s=1'; ?>" onclick="this.setAttribute('disabled', '')">
-          <svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-            <path d="M17.5 9.16675C17.279 9.16675 17.067 9.25455 16.9108 9.41083C16.7545 9.56711 16.6667 9.77907 16.6667 10.0001C16.6766 11.5609 16.1419 13.0764 15.1547 14.2855C14.1675 15.4945 12.7896 16.3215 11.2583 16.6239C9.72702 16.9264 8.13817 16.6854 6.76544 15.9424C5.39271 15.1994 4.32203 14.0011 3.73779 12.5536C3.15356 11.1062 3.09235 9.50034 3.56471 8.01264C4.03706 6.52494 5.01342 5.24853 6.32561 4.40323C7.6378 3.55793 9.20369 3.19668 10.7536 3.38167C12.3035 3.56667 13.7403 4.28635 14.8167 5.41675H12.8167C12.5957 5.41675 12.3837 5.50455 12.2274 5.66083C12.0712 5.81711 11.9834 6.02907 11.9834 6.25008C11.9834 6.47109 12.0712 6.68306 12.2274 6.83934C12.3837 6.99562 12.5957 7.08341 12.8167 7.08341H16.5917C16.8127 7.08341 17.0247 6.99562 17.1809 6.83934C17.3372 6.68306 17.425 6.47109 17.425 6.25008V2.50008C17.425 2.27907 17.3372 2.06711 17.1809 1.91083C17.0247 1.75455 16.8127 1.66675 16.5917 1.66675C16.3707 1.66675 16.1587 1.75455 16.0024 1.91083C15.8462 2.06711 15.7584 2.27907 15.7584 2.50008V3.97508C14.3706 2.64846 12.5673 1.84171 10.6534 1.69119C8.73943 1.54067 6.83221 2.05562 5.25412 3.14899C3.67603 4.24236 2.52386 5.84709 1.99238 7.69191C1.4609 9.53673 1.5827 11.5085 2.3372 13.2739C3.09169 15.0392 4.43261 16.49 6.13327 17.3808C7.83393 18.2716 9.79002 18.5479 11.6709 18.163C13.5518 17.778 15.242 16.7555 16.456 15.2681C17.6699 13.7808 18.3331 11.9199 18.3334 10.0001C18.3334 9.77907 18.2456 9.56711 18.0893 9.41083C17.933 9.25455 17.721 9.16675 17.5 9.16675Z" fill="currentColor"/>
-          </svg>
-          <span>Backup files</span>
-        </a>
-      
-      <?php elseif($state == '1'): ?>
+    <?php elseif($config_outdated): ?>
+      <h1>Configuration outdated</h1>
+      <p>The file "config.php" was created by an older version of this script without password protection.</p>
+      <p>Please delete "config.php" on the server (e.g. via FTP/SSH) and reload this page to run the setup again.</p>
+
+    <?php elseif(!$authenticated): ?>
+      <h1>Backup Script Login</h1>
+      <?php if($login_error !== ''): ?>
+        <p class="error"><?= h($login_error); ?></p>
+      <?php endif; ?>
+      <form action="index.php" method="POST">
+        <?= csrf_field(); ?>
+        <input type="hidden" name="action" value="login">
+        <label for="password">
+          <p>Password</p>
+          <input type="password" name="password" id="password" autocomplete="current-password" required autofocus>
+        </label>
+        <button type="submit"><span>Login</span></button>
+      </form>
+
+    <?php else: ?>
+      <h1>Create a backup (step <?= h($state); ?>)</h1>
+      <?php if($notice !== ''): ?>
+        <p class="error"><?= h($notice); ?></p>
+      <?php endif; ?>
+
+      <?php if($state === '0'): ?>
+        <p>Create backup for website "<?= h(SITE_NAME); ?>".</p>
+        <p>Create backup of all files in directory using <?= $tar_bin !== '' ? '<code>tar</code> (shell)' : '<code>PharData</code> (PHP)'; ?>:</p>
+        <pre><?= h(SITE_BASE_DIR); ?></pre>
+        <p><i>
+          Shell commands: <?= $shell_status[0] ? 'available' : 'not available: '. h($shell_status[1]); ?><br>
+          <?php if($shell_status[0]): ?>
+            tar: <?= $tar_bin !== '' ? h($tar_bin) . ($tar_gnu ? ' (GNU tar)' : '') : 'not found, PHP is used'; ?><br>
+          <?php endif; ?>
+          <?php if(SITE_HAS_DB == true && $db_server !== null): ?>
+            Database server: <?= $db_server['type'] !== '' ? ($db_server['type'] === 'mariadb' ? 'MariaDB ' : 'MySQL ') . h($db_server['version']) : 'not detected: '. h($db_server['error']); ?><br>
+            Database dump: <?= $dump_bin !== '' ? h($dump_bin) : 'PHP (mysqli)'; ?>
+          <?php endif; ?>
+        </i></p>
+        <?= step_button('1', 'Backup files'); ?>
+
+      <?php elseif($state === '1'): ?>
         <?php
-        if(SHELL == true) {
-          $cmd_data = 'tar --index-file=error_tar -v -c -f '. $file_name .'.tar '. SITE_BASE_DIR .'/';
-          $output_data = shell_exec($cmd_data);
-          $log_data = file_get_contents('error_tar');
-          if($log_data > '') {
+        $file_name_data = $paths['tar'];
+
+        // The script's own directory must not end up in the archive: config.php
+        // contains the database password in plain text
+        $script_rel = script_dir_relative();
+
+        if($tar_bin !== '') {
+          $index_file = $paths['base'] .'_index.txt';
+          $log_file = $paths['base'] .'_tar.log';
+
+          // Remove leftovers from previous runs so the result check can't be fooled
+          @unlink($file_name_data);
+          @unlink($index_file);
+          @unlink($log_file);
+
+          // tar stores member names relative to the filesystem root (the leading
+          // slash is removed), so the exclude pattern is built the same way
+          $exclude_opt = '';
+          if($script_rel !== '') {
+            $member_root = ltrim(rtrim(SITE_BASE_DIR, '/'), '/');
+            $exclude_pattern = ($member_root !== '' ? $member_root .'/': '') . $script_rel;
+            // fnmatch metacharacters would make the pattern match unintended paths
+            if(strpbrk($exclude_pattern, '*?[]\\') === false) {
+              $exclude_opt = ' --exclude='. escapeshellarg($exclude_pattern);
+            }
+          }
+
+          // Every argument is escaped: no value from the configuration can inject shell commands
+          // --index-file (list of archived files) is only supported by GNU tar
+          $cmd_data = escapeshellarg($tar_bin)
+            . $exclude_opt
+            . ($tar_gnu ? ' --index-file='. escapeshellarg($index_file) .' -v' : '')
+            .' -c -f '. escapeshellarg($file_name_data)
+            .' '. escapeshellarg(rtrim(SITE_BASE_DIR, '/') .'/')
+            .' 2> '. escapeshellarg($log_file);
+          exec($cmd_data, $output_data, $exit_code);
+
+          $log_data = file_exists($log_file) ? trim(file_get_contents($log_file)) : '';
+
+          if($exit_code === 0) {
             $bkp_data = true;
             $msg_state_data = 'Compressing files done';
+            if(file_exists($index_file)) {
+              $msg_state_data .= ' ('. count(file($index_file)) .' files archived)';
+            }
+          }
+          elseif($exit_code === 1 && $tar_gnu) {
+            // GNU tar exit code 1 = warnings only (e.g. "file changed as we read it"), archive is usable
+            $bkp_data = true;
+            $msg_state_data = 'Archive created, but tar reported warnings:<pre>'. h($log_data) .'</pre>';
           }
           else {
             $bkp_data = false;
-            $msg_state_data = 'Error during compressing files with the following command:<br><pre>'. $cmd_data .'</pre>';
+            $msg_state_data = 'Error during compressing files, tar exited with code '. (int) $exit_code .'. Command:<br><pre>'. h($cmd_data) .'</pre>'. ($log_data !== '' ? '<pre>'. h($log_data) .'</pre>' : '');
           }
+
+          @unlink($index_file);
+          @unlink($log_file);
         }
-        elseif(SHELL != true) {
+        else {
+          @unlink($file_name_data);
           try {
-            $phar = new PharData($file_name .'.tar');
-            $phar->buildFromDirectory(SITE_BASE_DIR .'/.');
-  
+            // buildFromDirectory() has no way to exclude paths, so the directory
+            // is walked manually: the script's own directory is skipped (it
+            // contains config.php) and symlinks are never followed. Note: empty
+            // directories are not stored by buildFromIterator().
+            $phar = new PharData($file_name_data);
+            $iterator = new RecursiveCallbackFilterIterator(
+              new RecursiveDirectoryIterator(SITE_BASE_DIR, FilesystemIterator::SKIP_DOTS),
+              function (SplFileInfo $file) use ($script_rel) {
+                if($file->isLink()) {
+                  return false;
+                }
+                if($script_rel !== '' && $file->isDir()
+                  && rtrim($file->getPathname(), '/') === rtrim(SITE_BASE_DIR, '/') .'/'. $script_rel) {
+                  return false;
+                }
+                return true;
+              }
+            );
+            $phar->buildFromIterator(new RecursiveIteratorIterator($iterator), rtrim(SITE_BASE_DIR, '/'));
+
             $bkp_data = true;
             $msg_state_data = 'Compressing files done';
           }
-          catch (Exception $e) {
+          catch (Throwable $e) {
             $bkp_data = false;
-            $msg_state_data = 'Error during compressing files: /n'. $e->getMessage();
+            $msg_state_data = 'Error during compressing files: '. h($e->getMessage());
           }
+        }
+        // Verify the archive really exists and is not empty
+        if($bkp_data && (!file_exists($file_name_data) || filesize($file_name_data) === 0)) {
+          $bkp_data = false;
+          $msg_state_data = 'The archive "'. h(basename($file_name_data)) .'" is missing or empty although no error was reported.';
         }
         ?>
         <?php if($bkp_data == true): ?>
-          <p>Created backup of all files sucessfully🎉</p>
-          <?php echo SITE_HAS_DB == true ? '<p>Go on with backup of database:</p><pre>'. DB_NAME .'</pre>' : '<p>Compress data in a ZIP archive and prepare for download:</p>'; ?>
-          <a href="<?php echo SITE_HAS_DB == true ? $url .'?s=2' : $url .'?s=3'; ?>" onclick="this.setAttribute('disabled', '')">
-            <svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-              <path d="M17.5 9.16675C17.279 9.16675 17.067 9.25455 16.9108 9.41083C16.7545 9.56711 16.6667 9.77907 16.6667 10.0001C16.6766 11.5609 16.1419 13.0764 15.1547 14.2855C14.1675 15.4945 12.7896 16.3215 11.2583 16.6239C9.72702 16.9264 8.13817 16.6854 6.76544 15.9424C5.39271 15.1994 4.32203 14.0011 3.73779 12.5536C3.15356 11.1062 3.09235 9.50034 3.56471 8.01264C4.03706 6.52494 5.01342 5.24853 6.32561 4.40323C7.6378 3.55793 9.20369 3.19668 10.7536 3.38167C12.3035 3.56667 13.7403 4.28635 14.8167 5.41675H12.8167C12.5957 5.41675 12.3837 5.50455 12.2274 5.66083C12.0712 5.81711 11.9834 6.02907 11.9834 6.25008C11.9834 6.47109 12.0712 6.68306 12.2274 6.83934C12.3837 6.99562 12.5957 7.08341 12.8167 7.08341H16.5917C16.8127 7.08341 17.0247 6.99562 17.1809 6.83934C17.3372 6.68306 17.425 6.47109 17.425 6.25008V2.50008C17.425 2.27907 17.3372 2.06711 17.1809 1.91083C17.0247 1.75455 16.8127 1.66675 16.5917 1.66675C16.3707 1.66675 16.1587 1.75455 16.0024 1.91083C15.8462 2.06711 15.7584 2.27907 15.7584 2.50008V3.97508C14.3706 2.64846 12.5673 1.84171 10.6534 1.69119C8.73943 1.54067 6.83221 2.05562 5.25412 3.14899C3.67603 4.24236 2.52386 5.84709 1.99238 7.69191C1.4609 9.53673 1.5827 11.5085 2.3372 13.2739C3.09169 15.0392 4.43261 16.49 6.13327 17.3808C7.83393 18.2716 9.79002 18.5479 11.6709 18.163C13.5518 17.778 15.242 16.7555 16.456 15.2681C17.6699 13.7808 18.3331 11.9199 18.3334 10.0001C18.3334 9.77907 18.2456 9.56711 18.0893 9.41083C17.933 9.25455 17.721 9.16675 17.5 9.16675Z" fill="currentColor"/>
-            </svg>
-            <span><?php echo SITE_HAS_DB == true ? 'Backup database' : 'Create ZIP archive'; ?></span>
-          </a>
-        <?php elseif($bkp_data == false): ?>
-          <p>Error during backup: <?php echo $msg_state_data; ?></p>
+          <p>Created backup of all files successfully🎉</p>
+          <p><?= $msg_state_data; ?></p>
+          <?php echo SITE_HAS_DB == true ? '<p>Go on with backup of database:</p><pre>'. h(DB_NAME) .'</pre>' : '<p>Compress data in a ZIP archive and prepare for download:</p>'; ?>
+          <?= SITE_HAS_DB == true ? step_button('2', 'Backup database') : step_button('3', 'Create ZIP archive'); ?>
+        <?php else: ?>
+          <p>Error during backup: <?= $msg_state_data; ?></p>
+          <?= step_button('1', 'Try again'); ?>
         <?php endif; ?>
 
-      <?php elseif($state == '2'): ?>
+      <?php elseif($state === '2'): ?>
         <?php
-        if(SHELL == true) {
-          $cmd_db = 'mysqldump --log-error=error_mysqldump --no-tablespaces --host=' . DB_HOST . ' ' . DB_NAME .' > '. DB_NAME .'.sql -u '. DB_USER .' -p\''. DB_PASSWORD .'\'';
-          $output_db = shell_exec($cmd_db);
-          $log_db = file_get_contents('error_mysqldump');
-          if($log_db > '') {
+        $file_name_db = $paths['sql'];
+        if($dump_bin !== '') {
+          // mariadb-dump or mysqldump, detected live (see above)
+          $dump_cmd = basename($dump_bin);
+          $log_file_db = $paths['base'] .'_dump.log';
+          $stderr_file_db = $paths['base'] .'_dump_stderr.log';
+
+          // Remove leftovers from previous runs so the result check can't be fooled
+          @unlink($file_name_db);
+          @unlink($log_file_db);
+          @unlink($stderr_file_db);
+
+          // Pass the credentials in an option file (mode 0600) instead of the command line,
+          // so the password is neither visible in the process list nor able to inject commands
+          $credentials_file = @tempnam(sys_get_temp_dir(), 'bkp');
+          if($credentials_file === false) {
+            $credentials_file = $paths['base'] .'_credentials.cnf';
+          }
+          $credentials = "[client]\n"
+            .'user='. option_file_value(DB_USER) ."\n"
+            .'password='. option_file_value(DB_PASSWORD) ."\n"
+            // Optional port in the host name, e.g. "localhost:3307"
+            . (preg_match('/^(.+):(\d{1,5})$/', DB_HOST, $host_parts)
+              ? 'host='. option_file_value($host_parts[1]) ."\nport=". (int) $host_parts[2] ."\n"
+              : 'host='. option_file_value(DB_HOST) ."\n");
+
+          if(file_put_contents($credentials_file, $credentials, LOCK_EX) === false || !@chmod($credentials_file, 0600)) {
+            @unlink($credentials_file);
             $bkp_db = false;
-            $msg_state_db = 'Error during backup of database:<br><pre>'. $log_db .'</pre>';
+            $msg_state_db = 'Cannot create the temporary credentials file for "'. $dump_cmd .'".';
           }
           else {
-            $bkp_db = true;
-            $msg_state_db = 'Backup of database done';
-          }
-        }
-        elseif(SHELL != true) {
-          if(DB_NAME && DB_HOST && DB_USER && DB_PASSWORD) {
-            $mysqli = new mysqli(DB_HOST, DB_USER, DB_PASSWORD, DB_NAME);
-    
-            // open mysql connection
-            if($mysqli->errno) {
-              echo 'Errore di connessione al DB:' . $mysqli->error;
-              exit();
+            // --defaults-extra-file must be the first option
+            $cmd_db = escapeshellarg($dump_bin)
+              .' --defaults-extra-file='. escapeshellarg($credentials_file)
+              .' --log-error='. escapeshellarg($log_file_db)
+              .' --no-tablespaces'
+              .' --result-file='. escapeshellarg($file_name_db)
+              .' '. escapeshellarg(DB_NAME)
+              .' 2> '. escapeshellarg($stderr_file_db);
+            exec($cmd_db, $output_db, $exit_code);
+            @unlink($credentials_file);
+
+            $log_db = file_exists($log_file_db) ? trim(file_get_contents($log_file_db)) : '';
+            // stderr captures shell-level problems, e.g. "command not found" when the dump binary is missing
+            $stderr_db = file_exists($stderr_file_db) ? trim(file_get_contents($stderr_file_db)) : '';
+
+            if($exit_code !== 0) {
+              $bkp_db = false;
+              $msg_state_db = 'The command "'. $dump_cmd .'" exited with code '. (int) $exit_code .'.<pre>'. h(trim($log_db ."\n". $stderr_db)) .'</pre>';
+            }
+            elseif(!file_exists($file_name_db) || filesize($file_name_db) === 0) {
+              // e.g. the dump binary is not installed: no error log gets written, no dump file
+              $bkp_db = false;
+              $msg_state_db = 'The dump file is missing or empty. Check that "'. $dump_cmd .'" is installed and the database credentials are correct.<pre>'. h(trim($log_db ."\n". $stderr_db)) .'</pre>';
             }
             else {
+              $bkp_db = true;
+              $msg_state_db = 'Backup of database done ('. number_format(filesize($file_name_db)) .' bytes)';
+            }
+          }
+
+          @unlink($log_file_db);
+          @unlink($stderr_file_db);
+        }
+        else {
+          // Check which configuration values are missing
+          $missing_db_config = [];
+          if(!defined('DB_NAME') || !DB_NAME) { $missing_db_config[] = 'DB_NAME'; }
+          if(!defined('DB_HOST') || !DB_HOST) { $missing_db_config[] = 'DB_HOST'; }
+          if(!defined('DB_USER') || !DB_USER) { $missing_db_config[] = 'DB_USER'; }
+          if(!defined('DB_PASSWORD') || !DB_PASSWORD) { $missing_db_config[] = 'DB_PASSWORD'; }
+
+          if(empty($missing_db_config)) {
+            try {
+              $mysqli = new mysqli(DB_HOST, DB_USER, DB_PASSWORD, DB_NAME);
+              // Note: PHP >= 8.1 throws a mysqli_sql_exception on connection error
               $mysqli->set_charset('utf8');
-            }
-            // get all tables
-            $tables = array();
-            $sql = "SHOW TABLES";
-            $res = $mysqli->query($sql);
-    
-            while ($row = $res->fetch_row()) {
-                $tables[] = $row[0];
-            }
-            // get content for every table
-            $sqlScript = "";
-            foreach ($tables as $table) {
-                
-              // prepare SQLscript for creating table structure
-              $query = "SHOW CREATE TABLE $table";
-              $res = $mysqli->query($query);
-              $row = $res->fetch_row();
-              
-              $sqlScript .= "\n\n" . $row[1] . ";\n\n";
-              
-              $query = "SELECT * FROM $table";
-              $res = $mysqli->query($query);
-              
-              $columnCount = mysqli_num_fields($res);
-              
-              // prepare SQLscript for dumping data for each table
-              for ($i = 0; $i < $columnCount; $i ++) {
-                while ($row = $res->fetch_row()) {
-                  $sqlScript .= "INSERT INTO $table VALUES(";
-                  for ($j = 0; $j < $columnCount; $j ++) {
-                    $row[$j] = $row[$j];
-                    
-                    if (isset($row[$j])) {
-                      $sqlScript .= '"' . addslashes($row[$j]) . '"';
-                    }
-                    else {
-                      $sqlScript .= '""';
-                    }
-                    if ($j < ($columnCount - 1)) {
-                      $sqlScript .= ',';
-                    }
-                  }
-                  $sqlScript .= ");\n";
+
+              // get all tables
+              $tables = array();
+              $sql = "SHOW TABLES";
+              $res = $mysqli->query($sql);
+              if($res === false) {
+                throw new RuntimeException('Query "'. $sql .'" failed: '. $mysqli->error);
+              }
+              while ($row = $res->fetch_row()) {
+                  $tables[] = $row[0];
+              }
+              $res->free();
+
+              // get content for every table
+              $sqlScript = "";
+              foreach ($tables as $table) {
+
+                // prepare SQLscript for creating table structure
+                $query = "SHOW CREATE TABLE $table";
+                $res = $mysqli->query($query);
+                if($res === false) {
+                  throw new RuntimeException('Query "'. $query .'" failed: '. $mysqli->error);
                 }
-              }        
-              $sqlScript .= "\n"; 
-            }
-    
-            if(!empty($sqlScript)) {
+                $row = $res->fetch_row();
+
+                $sqlScript .= "\n\n" . $row[1] . ";\n\n";
+                $res->free();
+
+                $query = "SELECT * FROM $table";
+                $res = $mysqli->query($query);
+                if($res === false) {
+                  throw new RuntimeException('Query "'. $query .'" failed: '. $mysqli->error);
+                }
+
+                $columnCount = mysqli_num_fields($res);
+
+                // prepare SQLscript for dumping data for each table
+                for ($i = 0; $i < $columnCount; $i ++) {
+                  while ($row = $res->fetch_row()) {
+                    $sqlScript .= "INSERT INTO $table VALUES(";
+                    for ($j = 0; $j < $columnCount; $j ++) {
+                      if (isset($row[$j])) {
+                        $sqlScript .= '"' . addslashes($row[$j]) . '"';
+                      }
+                      else {
+                        $sqlScript .= '""';
+                      }
+                      if ($j < ($columnCount - 1)) {
+                        $sqlScript .= ',';
+                      }
+                    }
+                    $sqlScript .= ");\n";
+                  }
+                }
+                $sqlScript .= "\n";
+              }
+
+              if(empty($tables)) {
+                // Database has no tables: write a header so the ZIP step always finds a dump file
+                $sqlScript = '-- Backup of database "'. DB_NAME .'" created '. date('Y-m-d H:i:s') ."\n-- No tables found in this database\n";
+              }
+
               // Save the SQL script to a backup file
-              $fileHandler = fopen(DB_NAME .'.sql', 'w+');
-              $number_of_lines = fwrite($fileHandler, $sqlScript);
+              $fileHandler = fopen($file_name_db, 'w+');
+              if($fileHandler === false) {
+                throw new RuntimeException('Cannot open the dump file for writing: check the write permissions of the current directory');
+              }
+              $bytes_written = fwrite($fileHandler, $sqlScript);
               fclose($fileHandler);
+              if($bytes_written === false) {
+                throw new RuntimeException('Writing the dump file failed (out of disk space?)');
+              }
+
+              // Verify the dump file really exists and is not empty
+              if(!file_exists($file_name_db) || filesize($file_name_db) === 0) {
+                throw new RuntimeException('The dump file is missing or empty although it was written');
+              }
+
+              $bkp_db = true;
+              if(empty($tables)) {
+                $msg_state_db = 'Backup of database done (database "'. h(DB_NAME) .'" contains no tables, only a header was written)';
+              }
+              else {
+                $msg_state_db = 'Backup of database done ('. number_format(filesize($file_name_db)) .' bytes)';
+              }
             }
-            $bkp_db = true;
-            $msg_state_db = 'Backup of database done';
+            catch (Throwable $e) {
+              $bkp_db = false;
+              $msg_state_db = 'Connection or query problem while dumping database "'. h(DB_NAME) .'": '. h($e->getMessage());
+            }
           }
           else {
             $bkp_db = false;
-            $msg_state_db = 'Error during backup of database, the database credentials are not compelte';
+            $msg_state_db = 'Missing configuration: '. implode(', ', $missing_db_config);
           }
         }
         ?>
         <?php if($bkp_db == true): ?>
-          <p>Created backup of database sucessfully🎉</p>
+          <p>Created backup of database successfully🎉</p>
+          <p><?= $msg_state_db; ?></p>
           <p>Compress data in a ZIP archive and prepare for download:</p>
-          <a href="<?php echo $url .'?s=3'; ?>" onclick="this.setAttribute('disabled', '')">
-            <svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-              <path d="M17.5 9.16675C17.279 9.16675 17.067 9.25455 16.9108 9.41083C16.7545 9.56711 16.6667 9.77907 16.6667 10.0001C16.6766 11.5609 16.1419 13.0764 15.1547 14.2855C14.1675 15.4945 12.7896 16.3215 11.2583 16.6239C9.72702 16.9264 8.13817 16.6854 6.76544 15.9424C5.39271 15.1994 4.32203 14.0011 3.73779 12.5536C3.15356 11.1062 3.09235 9.50034 3.56471 8.01264C4.03706 6.52494 5.01342 5.24853 6.32561 4.40323C7.6378 3.55793 9.20369 3.19668 10.7536 3.38167C12.3035 3.56667 13.7403 4.28635 14.8167 5.41675H12.8167C12.5957 5.41675 12.3837 5.50455 12.2274 5.66083C12.0712 5.81711 11.9834 6.02907 11.9834 6.25008C11.9834 6.47109 12.0712 6.68306 12.2274 6.83934C12.3837 6.99562 12.5957 7.08341 12.8167 7.08341H16.5917C16.8127 7.08341 17.0247 6.99562 17.1809 6.83934C17.3372 6.68306 17.425 6.47109 17.425 6.25008V2.50008C17.425 2.27907 17.3372 2.06711 17.1809 1.91083C17.0247 1.75455 16.8127 1.66675 16.5917 1.66675C16.3707 1.66675 16.1587 1.75455 16.0024 1.91083C15.8462 2.06711 15.7584 2.27907 15.7584 2.50008V3.97508C14.3706 2.64846 12.5673 1.84171 10.6534 1.69119C8.73943 1.54067 6.83221 2.05562 5.25412 3.14899C3.67603 4.24236 2.52386 5.84709 1.99238 7.69191C1.4609 9.53673 1.5827 11.5085 2.3372 13.2739C3.09169 15.0392 4.43261 16.49 6.13327 17.3808C7.83393 18.2716 9.79002 18.5479 11.6709 18.163C13.5518 17.778 15.242 16.7555 16.456 15.2681C17.6699 13.7808 18.3331 11.9199 18.3334 10.0001C18.3334 9.77907 18.2456 9.56711 18.0893 9.41083C17.933 9.25455 17.721 9.16675 17.5 9.16675Z" fill="currentColor"/>
-            </svg>
-            <span>Create ZIP archive</span>
-          </a>
-        <?php elseif($bkp_db == false): ?>
-          <p>Error during backup: <?php echo $msg_state_db; ?></p>
+          <?= step_button('3', 'Create ZIP archive'); ?>
+        <?php else: ?>
+          <p>Error during backup: <?= $msg_state_db; ?></p>
+          <?= step_button('2', 'Try again'); ?>
         <?php endif; ?>
 
-      <?php elseif($state == '3'): ?>
+      <?php elseif($state === '3'): ?>
         <?php
-        // create a ZIP arcive with data and database
-        $zip = new ZipArchive;
-        if($zip->open($file_name .'.zip', ZipArchive::CREATE) === TRUE) {
-          // Add files to the zip file
-          $zip->addFile($file_name .'.tar');
-          if(SITE_HAS_DB == true) {
-            $zip->addFile(DB_NAME .'.sql');
-          }
-      
-          // All files are added, so close the zip file.
-          $zip->close();
-          $bkp_zip = true;
-          $msg_state_zip = 'Compressing files done';
+        // create a ZIP archive with data and database
+        $file_name_zip = $paths['zip'];
+        $file_name_tar = $paths['tar'];
+        $file_name_sql = $paths['sql'];
+        $zip_sources_missing = [];
+
+        // Verify that all source files exist and are not empty before zipping
+        if(!file_exists($file_name_tar) || filesize($file_name_tar) === 0) {
+          $zip_sources_missing[] = 'files archive (.tar)';
+        }
+        if(SITE_HAS_DB == true && (!file_exists($file_name_sql) || filesize($file_name_sql) === 0)) {
+          $zip_sources_missing[] = 'database dump (.sql)';
+        }
+
+        if(!empty($zip_sources_missing)) {
+          $bkp_zip = false;
+          $msg_state_zip = 'Missing or empty source files: '. implode(', ', $zip_sources_missing) .'. Please repeat the corresponding backup step first.';
         }
         else {
-          $bkp_zip = false;
-          $msg_state_zip = 'Error during compressing files';
+          @unlink($file_name_zip);
+          $zip = new ZipArchive;
+          if($zip->open($file_name_zip, ZipArchive::CREATE | ZipArchive::OVERWRITE) === TRUE) {
+            // Add files to the zip file, named without the random token
+            $zip->addFile($file_name_tar, $paths['download'] .'.tar');
+            if(SITE_HAS_DB == true) {
+              $zip->addFile($file_name_sql, preg_replace('/[^A-Za-z0-9_.-]/', '_', DB_NAME) .'.sql');
+            }
+
+            // All files are added, so close the zip file.
+            $zip->close();
+            if(filesize($file_name_zip) > 0) {
+              $bkp_zip = true;
+              $msg_state_zip = 'Compressing files done ('. number_format(filesize($file_name_zip)) .' bytes)';
+            }
+            else {
+              $bkp_zip = false;
+              $msg_state_zip = 'The ZIP file is empty although no error was reported.';
+            }
+          }
+          else {
+            $bkp_zip = false;
+            $msg_state_zip = 'Cannot create the ZIP file. ZipArchive status code: '. h($zip->getStatusString()) .' (check write permissions and available disk space)';
+          }
         }
         ?>
         <?php if($bkp_zip == true): ?>
-          <p>Created ZIP archive sucessfully🎉</p>
-          <a href="<?php echo $file_name .'.zip'; ?>" target="_blank">Download ZIP [<?php echo number_format((filesize($file_name .'.zip') / pow(1024, 2)), 0, '.', "'"); ?> MB]</a>
+          <p>Created ZIP archive successfully🎉</p>
+          <a href="index.php?download=1" target="_blank">Download ZIP [<?= number_format((filesize($file_name_zip) / pow(1024, 2)), 0, '.', "'"); ?> MB]</a>
           <p>Delete backup from server:</p>
-          <a href="<?php echo $url .'?s=4'; ?>" onclick="this.setAttribute('disabled', '')">
-            <svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-              <path d="M17.5 9.16675C17.279 9.16675 17.067 9.25455 16.9108 9.41083C16.7545 9.56711 16.6667 9.77907 16.6667 10.0001C16.6766 11.5609 16.1419 13.0764 15.1547 14.2855C14.1675 15.4945 12.7896 16.3215 11.2583 16.6239C9.72702 16.9264 8.13817 16.6854 6.76544 15.9424C5.39271 15.1994 4.32203 14.0011 3.73779 12.5536C3.15356 11.1062 3.09235 9.50034 3.56471 8.01264C4.03706 6.52494 5.01342 5.24853 6.32561 4.40323C7.6378 3.55793 9.20369 3.19668 10.7536 3.38167C12.3035 3.56667 13.7403 4.28635 14.8167 5.41675H12.8167C12.5957 5.41675 12.3837 5.50455 12.2274 5.66083C12.0712 5.81711 11.9834 6.02907 11.9834 6.25008C11.9834 6.47109 12.0712 6.68306 12.2274 6.83934C12.3837 6.99562 12.5957 7.08341 12.8167 7.08341H16.5917C16.8127 7.08341 17.0247 6.99562 17.1809 6.83934C17.3372 6.68306 17.425 6.47109 17.425 6.25008V2.50008C17.425 2.27907 17.3372 2.06711 17.1809 1.91083C17.0247 1.75455 16.8127 1.66675 16.5917 1.66675C16.3707 1.66675 16.1587 1.75455 16.0024 1.91083C15.8462 2.06711 15.7584 2.27907 15.7584 2.50008V3.97508C14.3706 2.64846 12.5673 1.84171 10.6534 1.69119C8.73943 1.54067 6.83221 2.05562 5.25412 3.14899C3.67603 4.24236 2.52386 5.84709 1.99238 7.69191C1.4609 9.53673 1.5827 11.5085 2.3372 13.2739C3.09169 15.0392 4.43261 16.49 6.13327 17.3808C7.83393 18.2716 9.79002 18.5479 11.6709 18.163C13.5518 17.778 15.242 16.7555 16.456 15.2681C17.6699 13.7808 18.3331 11.9199 18.3334 10.0001C18.3334 9.77907 18.2456 9.56711 18.0893 9.41083C17.933 9.25455 17.721 9.16675 17.5 9.16675Z" fill="currentColor"/>
-            </svg>
-            <span>Finish and cleanup</span>
-          </a>
-        <?php elseif($bkp_zip == false): ?>
-          <p>Error during compressing files: <?php echo $msg_state_zip; ?></p>
+          <?= step_button('4', 'Finish and cleanup'); ?>
+        <?php else: ?>
+          <p>Error during compressing files: <?= $msg_state_zip; ?></p>
+          <?= step_button('3', 'Try again'); ?>
         <?php endif; ?>
 
-      <?php elseif($state == '4'): ?>
+      <?php elseif($state === '4'): ?>
         <?php
-        // cleanup created files
-        if(unlink($file_name .'.zip')): ?>
-          <?php if(unlink($file_name .'.tar')): ?>
-            <?php if(SITE_HAS_DB == true && unlink(DB_NAME .'.sql')): ?>
-              <p>Files and database deleted from server</p>
-              <a href="https://<?php echo SITE_URL; ?>/">Show website <?php echo SITE_URL; ?></a>
-            <?php elseif(SITE_HAS_DB == false): ?>
-              <p>Files deleted from server</p>
-              <a href="https://<?php echo SITE_URL; ?>/">Show website <?php echo SITE_URL; ?></a>
-            <?php else: ?>
-              <p>Error during deleting backup database, please check manually!</p>
-            <?php endif; ?>
+        // cleanup created files of this backup
+        $cleanup_files = [$paths['zip'], $paths['tar'], $paths['sql']];
+
+        // cleanup leftovers of older or unfinished backups (incl. file names of previous versions)
+        foreach(['tar', 'sql', 'zip', 'txt', 'log', 'cnf'] as $extension) {
+          $cleanup_files = array_merge($cleanup_files, glob(__DIR__ .'/*_bkp_*.'. $extension) ?: []);
+        }
+        $cleanup_errors = remove_backup_files($cleanup_files);
+
+        // cleanup log files of previous versions
+        foreach(['error_tar', 'index_tar.txt', 'error_tar.log', 'error_mysqldump', 'error_mysqldump.log', 'error_mysqldump_stderr.log'] as $log_file) {
+          if(file_exists(__DIR__ .'/'. $log_file)) {
+            @unlink(__DIR__ .'/'. $log_file);
+          }
+        }
+
+        if(empty($cleanup_errors)): ?>
+          <?php if(SITE_HAS_DB == true): ?>
+            <p>Files and database dump deleted from server</p>
           <?php else: ?>
-            <p>Error during deleting backup files, please check manually!</p>
+            <p>Files deleted from server</p>
+          <?php endif; ?>
+          <?php if(SITE_URL !== ''): ?>
+            <a href="https://<?= h(SITE_URL); ?>/">Show website <?= h(SITE_URL); ?></a>
           <?php endif; ?>
         <?php else: ?>
-          <p>Error during deleting ZIP-File, please check manually!</p>
+          <p>Error during deleting files, please check manually:<br><?= implode('<br>', array_map('h', $cleanup_errors)); ?></p>
         <?php endif; ?>
-        <?php
-        // cleanup log files
-        if(file_exists('error_tar')) {
-          unlink('error_tar');
-        }
-        if(file_exists('error_mysqldump')) {
-          unlink('error_mysqldump');
-        }
-        ?>
 
-      <?php endif; ?> 
+      <?php endif; ?>
+
+      <form class="logout" action="index.php" method="POST">
+        <?= csrf_field(); ?>
+        <input type="hidden" name="action" value="logout">
+        <button type="submit"><span>Logout</span></button>
+      </form>
     <?php endif; ?>
   </div>
 </body>
