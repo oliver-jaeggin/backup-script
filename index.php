@@ -221,11 +221,314 @@ function remove_backup_files(array $files): array {
   return $errors;
 }
 
+/**
+ * Delete the files of the backup in progress and the leftovers of older or
+ * unfinished backups. Shared by the cleanup step of both modes.
+ * Returns a list of errors (empty on success).
+ */
+function cleanup_backup_files(array $paths): array {
+  $cleanup_files = [$paths['zip'], $paths['tar'], $paths['sql']];
+
+  // cleanup leftovers of older or unfinished backups (incl. file names of previous versions)
+  foreach(['tar', 'sql', 'zip', 'txt', 'log', 'cnf'] as $extension) {
+    $cleanup_files = array_merge($cleanup_files, glob(__DIR__ .'/*_bkp_*.'. $extension) ?: []);
+  }
+  $cleanup_errors = remove_backup_files($cleanup_files);
+
+  // cleanup log files of previous versions
+  foreach(['error_tar', 'index_tar.txt', 'error_tar.log', 'error_mysqldump', 'error_mysqldump.log', 'error_mysqldump_stderr.log'] as $log_file) {
+    if(file_exists(__DIR__ .'/'. $log_file)) {
+      @unlink(__DIR__ .'/'. $log_file);
+    }
+  }
+  return $cleanup_errors;
+}
+
+/** HTML of the cleanup result: the success message with the website link, or the error list */
+function render_cleanup_result(array $cleanup_errors): string {
+  if(!empty($cleanup_errors)) {
+    return '<p>Error during deleting files, please check manually:<br>'. implode('<br>', array_map('h', $cleanup_errors)) .'</p>';
+  }
+  $html = SITE_HAS_DB == true
+    ? '<p>Files and database dump deleted from server</p>'
+    : '<p>Files deleted from server</p>';
+  if(SITE_URL !== '') {
+    $html .= '<a href="https://'. h(SITE_URL) .'/">Show website '. h(SITE_URL) .'</a>';
+  }
+  return $html;
+}
+
 /** Quote a value for a MySQL/MariaDB option file */
 function option_file_value(string $value): string {
   // Inside double quotes the backslash is the escape character, so backslashes
   // and double quotes must both be escaped (backslashes first, then quotes)
   return '"'. str_replace(['\\', '"'], ['\\\\', '\"'], $value) .'"';
+}
+
+/**
+ * Create the database dump (SQL file). Shared by the normal mode (database step)
+ * and the save disk space mode (first step). Uses the dump binary when available,
+ * otherwise a mysqli fallback writes the dump. Returns [bool success, string message].
+ */
+function create_database_dump(array $paths, string $dump_bin): array {
+  $bkp_db = false;
+  $msg_state_db = '';
+
+  $file_name_db = $paths['sql'];
+  if($dump_bin !== '') {
+    // mariadb-dump or mysqldump, detected live (see above)
+    $dump_cmd = basename($dump_bin);
+    $log_file_db = $paths['base'] .'_dump.log';
+    $stderr_file_db = $paths['base'] .'_dump_stderr.log';
+
+    // Remove leftovers from previous runs so the result check can't be fooled
+    @unlink($file_name_db);
+    @unlink($log_file_db);
+    @unlink($stderr_file_db);
+
+    // Pass the credentials in an option file (mode 0600) instead of the command line,
+    // so the password is neither visible in the process list nor able to inject commands
+    $credentials_file = @tempnam(sys_get_temp_dir(), 'bkp');
+    if($credentials_file === false) {
+      $credentials_file = $paths['base'] .'_credentials.cnf';
+    }
+    $credentials = "[client]\n"
+      .'user='. option_file_value(DB_USER) ."\n"
+      .'password='. option_file_value(DB_PASSWORD) ."\n"
+      // Optional port in the host name, e.g. "localhost:3307"
+      . (preg_match('/^(.+):(\d{1,5})$/', DB_HOST, $host_parts)
+        ? 'host='. option_file_value($host_parts[1]) ."\nport=". (int) $host_parts[2] ."\n"
+        : 'host='. option_file_value(DB_HOST) ."\n");
+
+    if(file_put_contents($credentials_file, $credentials, LOCK_EX) === false || !@chmod($credentials_file, 0600)) {
+      @unlink($credentials_file);
+      $bkp_db = false;
+      $msg_state_db = 'Cannot create the temporary credentials file for "'. $dump_cmd .'".';
+    }
+    else {
+      // --defaults-extra-file must be the first option
+      $cmd_db = escapeshellarg($dump_bin)
+        .' --defaults-extra-file='. escapeshellarg($credentials_file)
+        .' --log-error='. escapeshellarg($log_file_db)
+        .' --no-tablespaces'
+        .' --result-file='. escapeshellarg($file_name_db)
+        .' '. escapeshellarg(DB_NAME)
+        .' 2> '. escapeshellarg($stderr_file_db);
+      exec($cmd_db, $output_db, $exit_code);
+      @unlink($credentials_file);
+
+      $log_db = file_exists($log_file_db) ? trim(file_get_contents($log_file_db)) : '';
+      // stderr captures shell-level problems, e.g. "command not found" when the dump binary is missing
+      $stderr_db = file_exists($stderr_file_db) ? trim(file_get_contents($stderr_file_db)) : '';
+
+      if($exit_code !== 0) {
+        $bkp_db = false;
+        $msg_state_db = 'The command "'. $dump_cmd .'" exited with code '. (int) $exit_code .'.<pre>'. h(trim($log_db ."\n". $stderr_db)) .'</pre>';
+      }
+      elseif(!file_exists($file_name_db) || filesize($file_name_db) === 0) {
+        // e.g. the dump binary is not installed: no error log gets written, no dump file
+        $bkp_db = false;
+        $msg_state_db = 'The dump file is missing or empty. Check that "'. $dump_cmd .'" is installed and the database credentials are correct.<pre>'. h(trim($log_db ."\n". $stderr_db)) .'</pre>';
+      }
+      else {
+        $bkp_db = true;
+        $msg_state_db = 'Backup of database done ('. number_format(filesize($file_name_db)) .' bytes)';
+      }
+    }
+
+    @unlink($log_file_db);
+    @unlink($stderr_file_db);
+  }
+  else {
+    // Check which configuration values are missing
+    $missing_db_config = [];
+    if(!defined('DB_NAME') || !DB_NAME) { $missing_db_config[] = 'DB_NAME'; }
+    if(!defined('DB_HOST') || !DB_HOST) { $missing_db_config[] = 'DB_HOST'; }
+    if(!defined('DB_USER') || !DB_USER) { $missing_db_config[] = 'DB_USER'; }
+    if(!defined('DB_PASSWORD') || !DB_PASSWORD) { $missing_db_config[] = 'DB_PASSWORD'; }
+
+    if(empty($missing_db_config)) {
+      try {
+        $mysqli = new mysqli(DB_HOST, DB_USER, DB_PASSWORD, DB_NAME);
+        // Note: PHP >= 8.1 throws a mysqli_sql_exception on connection error
+        $mysqli->set_charset('utf8');
+
+        // get all tables
+        $tables = array();
+        $sql = "SHOW TABLES";
+        $res = $mysqli->query($sql);
+        if($res === false) {
+          throw new RuntimeException('Query "'. $sql .'" failed: '. $mysqli->error);
+        }
+        while ($row = $res->fetch_row()) {
+            $tables[] = $row[0];
+        }
+        $res->free();
+
+        // get content for every table
+        $sqlScript = "";
+        foreach ($tables as $table) {
+
+          // prepare SQLscript for creating table structure
+          $query = "SHOW CREATE TABLE $table";
+          $res = $mysqli->query($query);
+          if($res === false) {
+            throw new RuntimeException('Query "'. $query .'" failed: '. $mysqli->error);
+          }
+          $row = $res->fetch_row();
+
+          $sqlScript .= "\n\n" . $row[1] . ";\n\n";
+          $res->free();
+
+          $query = "SELECT * FROM $table";
+          $res = $mysqli->query($query);
+          if($res === false) {
+            throw new RuntimeException('Query "'. $query .'" failed: '. $mysqli->error);
+          }
+
+          $columnCount = mysqli_num_fields($res);
+
+          // prepare SQLscript for dumping data for each table
+          for ($i = 0; $i < $columnCount; $i ++) {
+            while ($row = $res->fetch_row()) {
+              $sqlScript .= "INSERT INTO $table VALUES(";
+              for ($j = 0; $j < $columnCount; $j ++) {
+                if (isset($row[$j])) {
+                  $sqlScript .= '"' . addslashes($row[$j]) . '"';
+                }
+                else {
+                  $sqlScript .= '""';
+                }
+                if ($j < ($columnCount - 1)) {
+                  $sqlScript .= ',';
+                }
+              }
+              $sqlScript .= ");\n";
+            }
+          }
+          $sqlScript .= "\n";
+        }
+
+        if(empty($tables)) {
+          // Database has no tables: write a header so the ZIP step always finds a dump file
+          $sqlScript = '-- Backup of database "'. DB_NAME .'" created '. date('Y-m-d H:i:s') ."\n-- No tables found in this database\n";
+        }
+
+        // Save the SQL script to a backup file
+        $fileHandler = fopen($file_name_db, 'w+');
+        if($fileHandler === false) {
+          throw new RuntimeException('Cannot open the dump file for writing: check the write permissions of the current directory');
+        }
+        $bytes_written = fwrite($fileHandler, $sqlScript);
+        fclose($fileHandler);
+        if($bytes_written === false) {
+          throw new RuntimeException('Writing the dump file failed (out of disk space?)');
+        }
+
+        // Verify the dump file really exists and is not empty
+        if(!file_exists($file_name_db) || filesize($file_name_db) === 0) {
+          throw new RuntimeException('The dump file is missing or empty although it was written');
+        }
+
+        $bkp_db = true;
+        if(empty($tables)) {
+          $msg_state_db = 'Backup of database done (database "'. h(DB_NAME) .'" contains no tables, only a header was written)';
+        }
+        else {
+          $msg_state_db = 'Backup of database done ('. number_format(filesize($file_name_db)) .' bytes)';
+        }
+      }
+      catch (Throwable $e) {
+        $bkp_db = false;
+        $msg_state_db = 'Connection or query problem while dumping database "'. h(DB_NAME) .'": '. h($e->getMessage());
+      }
+    }
+    else {
+      $bkp_db = false;
+      $msg_state_db = 'Missing configuration: '. implode(', ', $missing_db_config);
+    }
+  }
+
+  return [$bkp_db, $msg_state_db];
+}
+
+/**
+ * Create the ZIP archive of the save disk space mode: the files of SITE_BASE_DIR
+ * are packed directly into the ZIP (no intermediate TAR), together with the
+ * database dump when a database is configured. Symlinks are skipped, the
+ * script's own directory is excluded (it contains config.php), empty directories
+ * are preserved. Entry names mirror the TAR member names: full path from the
+ * filesystem root without the leading slash, so both archive types restore the
+ * same directory structure. Returns [bool success, string message].
+ */
+function create_directory_zip(array $paths): array {
+  $file_name_zip = $paths['zip'];
+  $file_name_sql = $paths['sql'];
+
+  // Verify that the database dump exists before zipping, so the ZIP step can't
+  // silently produce an archive without the database
+  if(SITE_HAS_DB == true && (!file_exists($file_name_sql) || filesize($file_name_sql) === 0)) {
+    return [false, 'Missing or empty source files: database dump (.sql). Please repeat the database backup step first.'];
+  }
+
+  @unlink($file_name_zip);
+  $zip = new ZipArchive;
+  if($zip->open($file_name_zip, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== TRUE) {
+    return [false, 'Cannot create the ZIP file. ZipArchive status code: '. h($zip->getStatusString()) .' (check write permissions and available disk space)'];
+  }
+
+  try {
+    // buildFromDirectory() has no way to exclude paths, so the directory is
+    // walked manually (same filter as the PharData fallback of the TAR step)
+    $script_rel = script_dir_relative();
+    $iterator = new RecursiveCallbackFilterIterator(
+      new RecursiveDirectoryIterator(rtrim(SITE_BASE_DIR, '/'), FilesystemIterator::SKIP_DOTS),
+      function (SplFileInfo $file) use ($script_rel) {
+        if($file->isLink()) {
+          return false;
+        }
+        if($script_rel !== '' && $file->isDir()
+          && rtrim($file->getPathname(), '/') === rtrim(SITE_BASE_DIR, '/') .'/'. $script_rel) {
+          return false;
+        }
+        return true;
+      }
+    );
+    $file_count = 0;
+    foreach(new RecursiveIteratorIterator($iterator, RecursiveIteratorIterator::SELF_FIRST) as $file) {
+      // Entry name as stored by tar: full path from the filesystem root, the
+      // leading slash is removed
+      $member = ltrim($file->getPathname(), '/');
+      if($file->isDir()) {
+        // Empty directories would vanish from the ZIP without an explicit entry
+        $entries = @scandir($file->getPathname());
+        if($entries !== false && count(array_diff($entries, ['.', '..'])) === 0) {
+          $zip->addEmptyDir($member);
+        }
+      }
+      else {
+        $zip->addFile($file->getPathname(), $member);
+        $file_count++;
+      }
+    }
+    if(SITE_HAS_DB == true) {
+      // The dump is stored like in the normal mode, named without the random token
+      $zip->addFile($file_name_sql, preg_replace('/[^A-Za-z0-9_.-]/', '_', DB_NAME) .'.sql');
+      $file_count++;
+    }
+    $zip->close();
+
+    if(!file_exists($file_name_zip) || filesize($file_name_zip) === 0) {
+      return [false, 'The ZIP file is empty although no error was reported.'];
+    }
+    return [true, 'Compressing files done ('. $file_count .' files, '. number_format(filesize($file_name_zip)) .' bytes)'];
+  }
+  catch (Throwable $e) {
+    // Remove the partial archive: an open ZipArchive that was not closed cleanly
+    // leaves an unusable file behind
+    @unlink($file_name_zip);
+    return [false, 'Error during compressing files: '. h($e->getMessage())];
+  }
 }
 
 function spinner_icon(): string {
@@ -275,6 +578,10 @@ if(is_file(CONFIG_FILE)) {
   include CONFIG_FILE;
 }
 $config = defined('CONFIG') && CONFIG == true;
+// Save disk space mode: optional, chosen during the setup. It skips the intermediate
+// TAR archive and packs the files (plus the database dump) directly into the ZIP.
+// Configurations of older versions do not define this constant: they keep the normal mode.
+$save_disk_space_mode = defined('SAVE_DISK_SPACE_MODE') && SAVE_DISK_SPACE_MODE == true;
 // Configurations of older versions have no password: they must be recreated
 $config_outdated = $config && !defined('ADMIN_PASSWORD_HASH');
 // Bind the login to the current password: a new setup invalidates existing sessions
@@ -341,6 +648,7 @@ if(!$config && $action === 'setup') {
   $admin_password = post_value('admin-password', false);
   $admin_password_confirm = post_value('admin-password-confirm', false);
   $setup_has_db = post_value('site-db') === 'true';
+  $setup_save_disk_space = post_value('save-disk-space') === 'true';
   $site_db_name = post_value('site-db-name');
   $site_db_user = post_value('site-db-user');
   $site_db_psw = post_value('site-db-psw', false);
@@ -392,12 +700,13 @@ if(!$config && $action === 'setup') {
     $values = [
       // Shell access is detected on the server, never taken from the form.
       // Informational only: it is detected again before every backup.
-      'SHELL'               => shell_status()[0],
-      'SITE_NAME'           => $site_name,
-      'SITE_HAS_DB'         => $setup_has_db,
-      'SITE_BASE_DIR'       => $site_base_dir,
-      'SITE_URL'            => $site_url,
-      'ADMIN_PASSWORD_HASH' => $password_hash,
+      'SHELL'                => shell_status()[0],
+      'SITE_NAME'            => $site_name,
+      'SITE_HAS_DB'          => $setup_has_db,
+      'SAVE_DISK_SPACE_MODE' => $setup_save_disk_space,
+      'SITE_BASE_DIR'        => $site_base_dir,
+      'SITE_URL'             => $site_url,
+      'ADMIN_PASSWORD_HASH'  => $password_hash,
     ];
     if($setup_has_db) {
       $values += [
@@ -473,10 +782,16 @@ if($authenticated) {
 
   if($action === 'step') {
     $requested_step = post_value('step');
+    // The valid step numbers depend on the mode: the normal mode has four steps,
+    // the save disk space mode skips the TAR archive and therefore has fewer.
+    // A step number that does not exist in the active mode re-renders the intro page
+    $valid_steps = $save_disk_space_mode
+      ? (SITE_HAS_DB == true ? ['1', '2', '3'] : ['1', '2'])
+      : ['1', '2', '3', '4'];
     if(!csrf_valid()) {
       $notice = 'Your session has expired. Please start the backup again.';
     }
-    elseif(in_array($requested_step, ['1', '2', '3', '4'], true)) {
+    elseif(in_array($requested_step, $valid_steps, true)) {
       if($requested_step === '1') {
         // Remove the files of a previous, unfinished backup of this session
         $previous = backup_paths();
@@ -492,7 +807,10 @@ if($authenticated) {
       }
       else {
         $state = $requested_step;
-        if($state === '4') {
+        // The last step deletes the backup files and forgets them: normal mode
+        // step 4, save disk space mode step 3 (with database) or 2 (without)
+        $cleanup_step = $save_disk_space_mode ? (SITE_HAS_DB == true ? '3' : '2') : '4';
+        if($requested_step === $cleanup_step) {
           unset($_SESSION['bkp_base']);
         }
       }
@@ -501,19 +819,23 @@ if($authenticated) {
 }
 
 // Detect shell access, programs and database server live before every backup:
-// settings of the hosting (e.g. exec() enabled later) are taken into account without a new setup
+// settings of the hosting (e.g. exec() enabled later) are taken into account without a new setup.
+// Only the steps that need these programs trigger the detection: the normal mode uses tar for
+// the file step and the dump for the database step, the save disk space mode never uses tar and
+// needs the dump for its first step (plus the database status for the intro page)
 $shell_status = [false, ''];
 $tar_bin = '';
 $tar_gnu = false;
 $dump_bin = '';
 $db_server = null;
-if($authenticated && in_array($state, ['0', '1', '2'], true)) {
+$detect_states = $save_disk_space_mode ? ['0', '1'] : ['0', '1', '2'];
+if($authenticated && in_array($state, $detect_states, true)) {
   $shell_status = shell_status();
-  if($shell_status[0] && $state !== '2') {
+  if($shell_status[0] && !$save_disk_space_mode && $state !== '2') {
     $tar_bin = find_binary(['tar']);
     $tar_gnu = $tar_bin !== '' && is_gnu_tar($tar_bin);
   }
-  if(SITE_HAS_DB == true && $state !== '1') {
+  if(SITE_HAS_DB == true && ($save_disk_space_mode || $state !== '1')) {
     $db_server = detect_db_server(DB_HOST, DB_USER, DB_PASSWORD, DB_NAME);
     $db_type_live = $db_server['type'] !== '' ? $db_server['type'] : (defined('DB_TYPE') ? DB_TYPE : 'mysql');
     if($shell_status[0]) {
@@ -732,6 +1054,11 @@ session_write_close();
               </label>
             </div>
           </fieldset>
+          <label for="save-disk-space">
+            <input type="checkbox" name="save-disk-space" id="save-disk-space" value="true">
+            Save disk space mode
+            <p><i>For webhosts with little disk space: the intermediate TAR file is skipped and the files (including the database dump) are packed directly into the ZIP. This setting cannot be changed later without deleting config.php and running the setup again.</i></p>
+          </label>
           <button type="submit">
             <span>Save configuration</span>
           </button>
@@ -764,7 +1091,63 @@ session_write_close();
         <p class="error"><?= h($notice); ?></p>
       <?php endif; ?>
 
-      <?php if($state === '0'): ?>
+      <?php if($save_disk_space_mode && $state === '0'): ?>
+        <p>Create backup for website "<?= h(SITE_NAME); ?>".</p>
+        <p>Save disk space mode is active: the intermediate TAR file is skipped and the files<?= SITE_HAS_DB == true ? ' and the database dump' : ''; ?> are packed directly into a ZIP archive.</p>
+        <pre><?= h(SITE_BASE_DIR); ?></pre>
+        <p><i>
+          Shell commands: <?= $shell_status[0] ? 'available' : 'not available: '. h($shell_status[1]); ?><br>
+          <?php if(SITE_HAS_DB == true && $db_server !== null): ?>
+            Database server: <?= $db_server['type'] !== '' ? ($db_server['type'] === 'mariadb' ? 'MariaDB ' : 'MySQL ') . h($db_server['version']) : 'not detected: '. h($db_server['error']); ?><br>
+            Database dump: <?= $dump_bin !== '' ? h($dump_bin) : 'PHP (mysqli)'; ?>
+          <?php endif; ?>
+        </i></p>
+        <?= SITE_HAS_DB == true ? step_button('1', 'Backup database') : step_button('1', 'Create ZIP archive'); ?>
+
+      <?php elseif($save_disk_space_mode && $state === '1'): ?>
+        <?php if(SITE_HAS_DB == true): ?>
+          <?php [$bkp_db, $msg_state_db] = create_database_dump($paths, $dump_bin); ?>
+          <?php if($bkp_db == true): ?>
+            <p>Created backup of database successfully🎉</p>
+            <p><?= $msg_state_db; ?></p>
+            <p>Compress data in a ZIP archive and prepare for download:</p>
+            <?= step_button('2', 'Create ZIP archive'); ?>
+          <?php else: ?>
+            <p>Error during backup: <?= $msg_state_db; ?></p>
+            <?= step_button('1', 'Try again'); ?>
+          <?php endif; ?>
+        <?php else: ?>
+          <?php [$bkp_zip, $msg_state_zip] = create_directory_zip($paths); ?>
+          <?php if($bkp_zip == true): ?>
+            <p>Created ZIP archive successfully🎉</p>
+            <p><?= $msg_state_zip; ?></p>
+            <a href="index.php?download=1" target="_blank">Download ZIP [<?= number_format((filesize($paths['zip']) / pow(1024, 2)), 0, '.', "'"); ?> MB]</a>
+            <p>Delete backup from server:</p>
+            <?= step_button('2', 'Finish and cleanup'); ?>
+          <?php else: ?>
+            <p>Error during compressing files: <?= $msg_state_zip; ?></p>
+            <?= step_button('1', 'Try again'); ?>
+          <?php endif; ?>
+        <?php endif; ?>
+
+      <?php elseif($save_disk_space_mode && $state === '2' && SITE_HAS_DB == true): ?>
+        <?php [$bkp_zip, $msg_state_zip] = create_directory_zip($paths); ?>
+        <?php if($bkp_zip == true): ?>
+          <p>Created ZIP archive successfully🎉</p>
+          <p><?= $msg_state_zip; ?></p>
+          <a href="index.php?download=1" target="_blank">Download ZIP [<?= number_format((filesize($paths['zip']) / pow(1024, 2)), 0, '.', "'"); ?> MB]</a>
+          <p>Delete backup from server:</p>
+          <?= step_button('3', 'Finish and cleanup'); ?>
+        <?php else: ?>
+          <p>Error during compressing files: <?= $msg_state_zip; ?></p>
+          <?= step_button('2', 'Try again'); ?>
+        <?php endif; ?>
+
+      <?php elseif(($save_disk_space_mode && $state === '2' && SITE_HAS_DB != true) || ($save_disk_space_mode && $state === '3' && SITE_HAS_DB == true)): ?>
+        <?php $cleanup_errors = cleanup_backup_files($paths); ?>
+        <?= render_cleanup_result($cleanup_errors); ?>
+
+      <?php elseif($state === '0'): ?>
         <p>Create backup for website "<?= h(SITE_NAME); ?>".</p>
         <p>Create backup of all files in directory using <?= $tar_bin !== '' ? '<code>tar</code> (shell)' : '<code>PharData</code> (PHP)'; ?>:</p>
         <pre><?= h(SITE_BASE_DIR); ?></pre>
@@ -889,182 +1272,7 @@ session_write_close();
         <?php endif; ?>
 
       <?php elseif($state === '2'): ?>
-        <?php
-        $file_name_db = $paths['sql'];
-        if($dump_bin !== '') {
-          // mariadb-dump or mysqldump, detected live (see above)
-          $dump_cmd = basename($dump_bin);
-          $log_file_db = $paths['base'] .'_dump.log';
-          $stderr_file_db = $paths['base'] .'_dump_stderr.log';
-
-          // Remove leftovers from previous runs so the result check can't be fooled
-          @unlink($file_name_db);
-          @unlink($log_file_db);
-          @unlink($stderr_file_db);
-
-          // Pass the credentials in an option file (mode 0600) instead of the command line,
-          // so the password is neither visible in the process list nor able to inject commands
-          $credentials_file = @tempnam(sys_get_temp_dir(), 'bkp');
-          if($credentials_file === false) {
-            $credentials_file = $paths['base'] .'_credentials.cnf';
-          }
-          $credentials = "[client]\n"
-            .'user='. option_file_value(DB_USER) ."\n"
-            .'password='. option_file_value(DB_PASSWORD) ."\n"
-            // Optional port in the host name, e.g. "localhost:3307"
-            . (preg_match('/^(.+):(\d{1,5})$/', DB_HOST, $host_parts)
-              ? 'host='. option_file_value($host_parts[1]) ."\nport=". (int) $host_parts[2] ."\n"
-              : 'host='. option_file_value(DB_HOST) ."\n");
-
-          if(file_put_contents($credentials_file, $credentials, LOCK_EX) === false || !@chmod($credentials_file, 0600)) {
-            @unlink($credentials_file);
-            $bkp_db = false;
-            $msg_state_db = 'Cannot create the temporary credentials file for "'. $dump_cmd .'".';
-          }
-          else {
-            // --defaults-extra-file must be the first option
-            $cmd_db = escapeshellarg($dump_bin)
-              .' --defaults-extra-file='. escapeshellarg($credentials_file)
-              .' --log-error='. escapeshellarg($log_file_db)
-              .' --no-tablespaces'
-              .' --result-file='. escapeshellarg($file_name_db)
-              .' '. escapeshellarg(DB_NAME)
-              .' 2> '. escapeshellarg($stderr_file_db);
-            exec($cmd_db, $output_db, $exit_code);
-            @unlink($credentials_file);
-
-            $log_db = file_exists($log_file_db) ? trim(file_get_contents($log_file_db)) : '';
-            // stderr captures shell-level problems, e.g. "command not found" when the dump binary is missing
-            $stderr_db = file_exists($stderr_file_db) ? trim(file_get_contents($stderr_file_db)) : '';
-
-            if($exit_code !== 0) {
-              $bkp_db = false;
-              $msg_state_db = 'The command "'. $dump_cmd .'" exited with code '. (int) $exit_code .'.<pre>'. h(trim($log_db ."\n". $stderr_db)) .'</pre>';
-            }
-            elseif(!file_exists($file_name_db) || filesize($file_name_db) === 0) {
-              // e.g. the dump binary is not installed: no error log gets written, no dump file
-              $bkp_db = false;
-              $msg_state_db = 'The dump file is missing or empty. Check that "'. $dump_cmd .'" is installed and the database credentials are correct.<pre>'. h(trim($log_db ."\n". $stderr_db)) .'</pre>';
-            }
-            else {
-              $bkp_db = true;
-              $msg_state_db = 'Backup of database done ('. number_format(filesize($file_name_db)) .' bytes)';
-            }
-          }
-
-          @unlink($log_file_db);
-          @unlink($stderr_file_db);
-        }
-        else {
-          // Check which configuration values are missing
-          $missing_db_config = [];
-          if(!defined('DB_NAME') || !DB_NAME) { $missing_db_config[] = 'DB_NAME'; }
-          if(!defined('DB_HOST') || !DB_HOST) { $missing_db_config[] = 'DB_HOST'; }
-          if(!defined('DB_USER') || !DB_USER) { $missing_db_config[] = 'DB_USER'; }
-          if(!defined('DB_PASSWORD') || !DB_PASSWORD) { $missing_db_config[] = 'DB_PASSWORD'; }
-
-          if(empty($missing_db_config)) {
-            try {
-              $mysqli = new mysqli(DB_HOST, DB_USER, DB_PASSWORD, DB_NAME);
-              // Note: PHP >= 8.1 throws a mysqli_sql_exception on connection error
-              $mysqli->set_charset('utf8');
-
-              // get all tables
-              $tables = array();
-              $sql = "SHOW TABLES";
-              $res = $mysqli->query($sql);
-              if($res === false) {
-                throw new RuntimeException('Query "'. $sql .'" failed: '. $mysqli->error);
-              }
-              while ($row = $res->fetch_row()) {
-                  $tables[] = $row[0];
-              }
-              $res->free();
-
-              // get content for every table
-              $sqlScript = "";
-              foreach ($tables as $table) {
-
-                // prepare SQLscript for creating table structure
-                $query = "SHOW CREATE TABLE $table";
-                $res = $mysqli->query($query);
-                if($res === false) {
-                  throw new RuntimeException('Query "'. $query .'" failed: '. $mysqli->error);
-                }
-                $row = $res->fetch_row();
-
-                $sqlScript .= "\n\n" . $row[1] . ";\n\n";
-                $res->free();
-
-                $query = "SELECT * FROM $table";
-                $res = $mysqli->query($query);
-                if($res === false) {
-                  throw new RuntimeException('Query "'. $query .'" failed: '. $mysqli->error);
-                }
-
-                $columnCount = mysqli_num_fields($res);
-
-                // prepare SQLscript for dumping data for each table
-                for ($i = 0; $i < $columnCount; $i ++) {
-                  while ($row = $res->fetch_row()) {
-                    $sqlScript .= "INSERT INTO $table VALUES(";
-                    for ($j = 0; $j < $columnCount; $j ++) {
-                      if (isset($row[$j])) {
-                        $sqlScript .= '"' . addslashes($row[$j]) . '"';
-                      }
-                      else {
-                        $sqlScript .= '""';
-                      }
-                      if ($j < ($columnCount - 1)) {
-                        $sqlScript .= ',';
-                      }
-                    }
-                    $sqlScript .= ");\n";
-                  }
-                }
-                $sqlScript .= "\n";
-              }
-
-              if(empty($tables)) {
-                // Database has no tables: write a header so the ZIP step always finds a dump file
-                $sqlScript = '-- Backup of database "'. DB_NAME .'" created '. date('Y-m-d H:i:s') ."\n-- No tables found in this database\n";
-              }
-
-              // Save the SQL script to a backup file
-              $fileHandler = fopen($file_name_db, 'w+');
-              if($fileHandler === false) {
-                throw new RuntimeException('Cannot open the dump file for writing: check the write permissions of the current directory');
-              }
-              $bytes_written = fwrite($fileHandler, $sqlScript);
-              fclose($fileHandler);
-              if($bytes_written === false) {
-                throw new RuntimeException('Writing the dump file failed (out of disk space?)');
-              }
-
-              // Verify the dump file really exists and is not empty
-              if(!file_exists($file_name_db) || filesize($file_name_db) === 0) {
-                throw new RuntimeException('The dump file is missing or empty although it was written');
-              }
-
-              $bkp_db = true;
-              if(empty($tables)) {
-                $msg_state_db = 'Backup of database done (database "'. h(DB_NAME) .'" contains no tables, only a header was written)';
-              }
-              else {
-                $msg_state_db = 'Backup of database done ('. number_format(filesize($file_name_db)) .' bytes)';
-              }
-            }
-            catch (Throwable $e) {
-              $bkp_db = false;
-              $msg_state_db = 'Connection or query problem while dumping database "'. h(DB_NAME) .'": '. h($e->getMessage());
-            }
-          }
-          else {
-            $bkp_db = false;
-            $msg_state_db = 'Missing configuration: '. implode(', ', $missing_db_config);
-          }
-        }
-        ?>
+        <?php [$bkp_db, $msg_state_db] = create_database_dump($paths, $dump_bin); ?>
         <?php if($bkp_db == true): ?>
           <p>Created backup of database successfully🎉</p>
           <p><?= $msg_state_db; ?></p>
@@ -1133,35 +1341,8 @@ session_write_close();
         <?php endif; ?>
 
       <?php elseif($state === '4'): ?>
-        <?php
-        // cleanup created files of this backup
-        $cleanup_files = [$paths['zip'], $paths['tar'], $paths['sql']];
-
-        // cleanup leftovers of older or unfinished backups (incl. file names of previous versions)
-        foreach(['tar', 'sql', 'zip', 'txt', 'log', 'cnf'] as $extension) {
-          $cleanup_files = array_merge($cleanup_files, glob(__DIR__ .'/*_bkp_*.'. $extension) ?: []);
-        }
-        $cleanup_errors = remove_backup_files($cleanup_files);
-
-        // cleanup log files of previous versions
-        foreach(['error_tar', 'index_tar.txt', 'error_tar.log', 'error_mysqldump', 'error_mysqldump.log', 'error_mysqldump_stderr.log'] as $log_file) {
-          if(file_exists(__DIR__ .'/'. $log_file)) {
-            @unlink(__DIR__ .'/'. $log_file);
-          }
-        }
-
-        if(empty($cleanup_errors)): ?>
-          <?php if(SITE_HAS_DB == true): ?>
-            <p>Files and database dump deleted from server</p>
-          <?php else: ?>
-            <p>Files deleted from server</p>
-          <?php endif; ?>
-          <?php if(SITE_URL !== ''): ?>
-            <a href="https://<?= h(SITE_URL); ?>/">Show website <?= h(SITE_URL); ?></a>
-          <?php endif; ?>
-        <?php else: ?>
-          <p>Error during deleting files, please check manually:<br><?= implode('<br>', array_map('h', $cleanup_errors)); ?></p>
-        <?php endif; ?>
+        <?php $cleanup_errors = cleanup_backup_files($paths); ?>
+        <?= render_cleanup_result($cleanup_errors); ?>
 
       <?php endif; ?>
 

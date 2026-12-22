@@ -7,6 +7,7 @@ Create and download a backup of your website or application directly in the brow
 - Creates a TAR archive of all files in the document root
 - Creates a dump of the database (MySQL/MariaDB) if one is configured
 - Combines both files into a ZIP archive and offers it for download
+- Optional **save disk space mode**: skips the intermediate TAR file and packs the files (including the database dump) directly into the ZIP – for webhosts with little disk space
 - Password protected: every action requires login, backups are not accessible directly
 - The directory of the script itself (including its configuration) is excluded from the backup
 - Uses shell commands (`tar`, `mysqldump`/`mariadb-dump`) when available, otherwise pure PHP (`PharData`, `mysqli`)
@@ -35,6 +36,7 @@ The first time you open the script, a setup form is shown. You need to provide:
 - **Site name**: used for the backup file names (letters, digits, `-` and `_`, max. 40 characters)
 - **Password**: at least 12 characters, required for every login and download. It is stored as a hash in `config.php`
 - **Database credentials** (optional): database name, user, password and host. The host may include a port, e.g. `localhost:3307`
+- **Save disk space mode** (optional): for webhosts with little disk space. The intermediate TAR file is skipped and the files (including the database dump) are packed directly into the ZIP. This setting cannot be changed later without deleting `config.php` and running the setup again
 
 The setup creates the `config.php` file with mode `0600`. Keep this file private: it contains the password hash and, if configured, the database password in plain text. Delete `config.php` to run the setup again. Configurations created by older versions of this script are detected and must be recreated.
 
@@ -44,12 +46,23 @@ The setup creates the `config.php` file with mode `0600`. Keep this file private
 
 After the setup you are logged in and can create the first backup. To start a new backup just call the script again, e.g. `your-domain.tld/backup-script`.
 
+**Normal mode (default)**
+
 1. **Step 1 – Files**: creates a TAR archive of all files in the document root
 2. **Step 2 – Database**: creates a dump of the database (skipped when no database is configured)
 3. **Step 3 – ZIP**: combines the files into a ZIP archive
-4. **Step 4 – Download**: provides the download link and deletes all files from the server afterwards
+4. **Step 4 – Cleanup**: provides the download link and deletes all files from the server afterwards
 
-The login expires after 30 minutes of inactivity. If you abandon a backup before step 4, the leftover files are removed automatically when you complete the next backup.
+**Save disk space mode** (enabled during the setup)
+
+The intermediate TAR file is skipped, so the backup needs one step less:
+
+- **With database**: step 1 creates the database dump, step 2 packs the files and the dump directly into the ZIP, step 3 provides the download and cleans up
+- **Without database**: step 1 packs the files directly into the ZIP, step 2 provides the download and cleans up
+
+The ZIP of the save disk space mode contains the same files with the same names as the normal mode (the TAR archive and the dump are not part of it), so it restores the same directory structure.
+
+The login expires after 30 minutes of inactivity. If you abandon a backup before the last step, the leftover files are removed automatically when you complete the next backup.
 
 ## Security
 
