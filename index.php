@@ -687,8 +687,11 @@ function run_tar_oneshot(array $paths, string $tar_bin, bool $tar_gnu, string $s
 
   // Every argument is escaped: no value from the configuration can inject shell commands
   // --index-file (list of archived files) is only supported by GNU tar
+  // --ignore-failed-read (GNU tar only) keeps the run going when a file is
+  // deleted while the directory is walked (caches delete files continuously)
   $cmd_data = escapeshellarg($tar_bin)
     . $exclude_opt
+    . ($tar_gnu ? ' --ignore-failed-read' : '')
     . ($tar_gnu ? ' --index-file='. escapeshellarg($index_file) .' -v' : '')
     .' -c -f '. escapeshellarg($file_name_data)
     .' '. escapeshellarg(rtrim(SITE_BASE_DIR, '/') .'/')
@@ -728,10 +731,16 @@ function run_tar_oneshot(array $paths, string $tar_bin, bool $tar_gnu, string $s
  * request killed while tar was appending leaves garbage behind the last good
  * state, and the next call truncates it away before it continues.
  *
+ * Hosts may also kill tar itself (SIGKILL, exit code 137) when a single run
+ * runs too long: every tar run is then wrapped in the host's timeout program
+ * (when one exists), and a killed slice is rolled back and retried with a
+ * smaller budget derived from the measured write speed. After three kills in
+ * a row the backup ends with an error instead of looping forever.
+ *
  * Returns [bool success, string message, bool pending]; pending=true means
  * more slices follow and the caller should render the continue page.
  */
-function create_file_backup(array $paths, string $tar_bin, bool $tar_gnu, string $script_rel): array {
+function create_file_backup(array $paths, string $tar_bin, bool $tar_gnu, string $script_rel, string $timeout_bin = ''): array {
   $tar_file = $paths['tar'];
   $list_file = $paths['base'] .'_files.txt';
   $state_file = $paths['base'] .'_chunk.txt';
@@ -764,6 +773,8 @@ function create_file_backup(array $paths, string $tar_bin, bool $tar_gnu, string
       'slices'       => 0,
       'warn_slices'  => 0,
       'tar_size'     => 0,
+      'rate'         => 0.0,
+      'kill_attempts'=> 0,
     ];
     if(file_put_contents($list_file, implode("\n", $entries) ."\n") === false) {
       return [false, 'The entry list of the backup could not be written. Check the write permissions of the script directory.', false];
@@ -771,6 +782,16 @@ function create_file_backup(array $paths, string $tar_bin, bool $tar_gnu, string
   }
   elseif(!is_file($list_file)) {
     return [false, 'The entry list of the running backup is missing. Please start the backup again with step 1.', false];
+  }
+
+  // Fields of state files written by older versions of this script
+  $rate = isset($state['rate']) ? (float) $state['rate'] : 0.0;
+  $kill_attempts = isset($state['kill_attempts']) ? (int) $state['kill_attempts'] : 0;
+
+  // A slice the server killed three times in a row does not get a fourth
+  // attempt (this covers resuming a backup that already failed here)
+  if($kill_attempts >= 3) {
+    return [false, 'Error during compressing files: the server interrupted this slice '. $kill_attempts .' times in a row. Please start the backup again with step 1, or contact your host about killed processes.', false];
   }
 
   // Roll back a slice that was interrupted (e.g. the host killed the request
@@ -804,6 +825,14 @@ function create_file_backup(array $paths, string $tar_bin, bool $tar_gnu, string
   // is always packed. Deleted entries are not skipped: tar reports them (its
   // exit code 1 is treated as a warning), everything else is packed.
   $pos = (int) $state['pos'];
+  // Adaptive slice budget: once a slice has run, its measured write speed keeps
+  // the next slice small enough for the host (a 100 MB slice can take minutes
+  // on throttled shared hosting, which is what gets tar killed). The budget is
+  // capped by the configured slice size and floored at BKP_MIN_SLICE_BYTES.
+  $slice_budget = BKP_SLICE_BYTES;
+  if($rate > 0) {
+    $slice_budget = min(BKP_SLICE_BYTES, max(BKP_MIN_SLICE_BYTES, (int) round($rate * BKP_SLICE_SECONDS * 0.5)));
+  }
   $handle = @fopen($list_file, 'rb');
   if($handle === false) {
     return [false, 'The entry list of the running backup cannot be read. Please start the backup again with step 1.', false];
@@ -820,7 +849,7 @@ function create_file_backup(array $paths, string $tar_bin, bool $tar_gnu, string
       $skipped++;
       continue;
     }
-    if($slice !== [] && ($slice_bytes >= BKP_SLICE_BYTES || microtime(true) - $slice_start >= BKP_SLICE_SECONDS)) {
+    if($slice !== [] && ($slice_bytes >= $slice_budget || microtime(true) - $slice_start >= BKP_SLICE_SECONDS)) {
       break;
     }
     $slice[] = $line;
@@ -834,19 +863,76 @@ function create_file_backup(array $paths, string $tar_bin, bool $tar_gnu, string
 
   // The first slice creates the archive, every later slice appends to it.
   // No --exclude is needed: scan_backup_tree() already left out the script's directory.
+  // --ignore-failed-read (GNU tar only) turns entries that were deleted between
+  // the scan and this slice into a warning instead of a fatal exit code 2:
+  // caches such as boost-cache delete and rotate their files continuously, so
+  // without the flag almost every slice would abort. Structural errors (the
+  // archive or the list cannot be written/read) still exit with code 2, and
+  // bsdtar already treats missing entries as warnings (exit code 1).
   $first_slice = $pos === 0;
   file_put_contents($slice_file, implode("\n", $slice) ."\n");
   @unlink($log_file);
-  $cmd_data = escapeshellarg($tar_bin)
+  // Hard time cap per tar run: the slice budget bounds the amount of data,
+  // but on a slow disk even a small slice can run for minutes, and hosts kill
+  // long running processes (SIGKILL, exit code 137). The cap grows for the
+  // last allowed attempt, to give a single large entry a fair chance.
+  $timeout_cap = $kill_attempts < 2 ? (int) BKP_SLICE_SECONDS : (int) min(BKP_SLICE_SECONDS * 4, 120);
+  $cmd_data = $timeout_bin !== '' ? escapeshellarg($timeout_bin) .' -s KILL '. $timeout_cap .' ' : '';
+  $cmd_data .= escapeshellarg($tar_bin)
+    . ($tar_gnu ? ' --ignore-failed-read' : '')
     . ($first_slice ? ' -c' : ' -r')
     . ' -f '. escapeshellarg($tar_file)
     .' -T '. escapeshellarg($slice_file)
     .' 2> '. escapeshellarg($log_file);
   $output = [];
   $exit_code = -1;
+  $tar_started = microtime(true);
   exec($cmd_data, $output, $exit_code);
+  $tar_seconds = microtime(true) - $tar_started;
   $log_data = file_exists($log_file) ? trim((string) file_get_contents($log_file)) : '';
   @unlink($slice_file);
+
+  if($exit_code === 124 || $exit_code >= 128) {
+    // The server (or our own timeout wrapper) killed tar: the archive holds a
+    // partial member behind the last good state. Roll it back, remember how
+    // fast tar managed to write, and retry the same slice with a smaller
+    // budget. Exit code 2 (real tar errors) stays fatal below.
+    clearstatcache();
+    $written = is_file($tar_file) ? max(0, (int) filesize($tar_file) - (int) $state['tar_size']) : 0;
+    $rate = $written > 0 ? $written / max(0.05, $tar_seconds) : 0.0;
+    $rolled_back = true;
+    if(is_file($tar_file) && (int) filesize($tar_file) > (int) $state['tar_size']) {
+      // ftruncate() needs a stream resource, not a path
+      $handle = @fopen($tar_file, 'r+');
+      $rolled_back = $handle !== false && @ftruncate($handle, (int) $state['tar_size']);
+      if($handle !== false) {
+        fclose($handle);
+      }
+    }
+    $kill_attempts++;
+    $state['rate'] = round($rate, 1);
+    $state['kill_attempts'] = $kill_attempts;
+    $state_saved = file_put_contents($state_file, json_encode($state)) !== false;
+    @unlink($log_file);
+    if(!$rolled_back || !$state_saved) {
+      return [false, 'Error during compressing files: the server interrupted the slice (exit code '. (int) $exit_code .') and the archive could not be rolled back to its last good state. Please start the backup again with step 1.', false];
+    }
+    if($kill_attempts >= 3) {
+      // Name the largest entry of the slice: a single file that is too big for
+      // the server's limits cannot be sliced, so the user needs to know which
+      $largest = '';
+      $largest_size = 0;
+      foreach($slice as $entry) {
+        $size = is_link($entry) ? 0 : (int) @filesize($entry);
+        if($size > $largest_size) {
+          $largest_size = $size;
+          $largest = $entry;
+        }
+      }
+      return [false, 'Error during compressing files: the server has interrupted this slice '. $kill_attempts .' times in a row (last exit code '. (int) $exit_code .' after '. round($tar_seconds, 1) .' s; the slice holds '. count($slice) .' file(s) with ~'. format_bytes($slice_bytes) .($largest !== '' ? ', the largest is '. h($largest) .' ('. format_bytes($largest_size) .')' : '') .'). Your server seems to kill long running processes - please contact your host, or try the backup again later.', false];
+    }
+    return [false, 'The server interrupted the slice after '. round($tar_seconds, 1) .' s (exit code '. (int) $exit_code .'). The archive was rolled back to its last good state; the next attempt packs a smaller portion.', true];
+  }
 
   if($exit_code !== 0 && $exit_code !== 1) {
     return [false, 'Error during compressing files, tar exited with code '. (int) $exit_code .'. Command:<br><pre>'. h($cmd_data) .'</pre>'. ($log_data !== '' ? '<pre>'. h($log_data) .'</pre>' : ''), false];
@@ -859,6 +945,11 @@ function create_file_backup(array $paths, string $tar_bin, bool $tar_gnu, string
     $warning = true;
     $state['warn_slices'] = (int) $state['warn_slices'] + 1;
   }
+
+  // A clean slice resets the kill ladder; its measured write speed sets the
+  // budget of the next slice (see above)
+  $state['rate'] = round($slice_bytes / max(0.05, $tar_seconds), 1);
+  $state['kill_attempts'] = 0;
 
   // Record the progress, including the size of the archive: the next request
   // uses it to roll back a slice that was interrupted mid-write
@@ -896,9 +987,10 @@ function create_file_backup(array $paths, string $tar_bin, bool $tar_gnu, string
 
 /**
  * Form that continues the slice-wise file backup with the next request. On the
- * slice page it is submitted automatically when JavaScript is available; on the
- * intro page (resuming an unfinished backup) it is a plain button. The POST
- * carries the CSRF token like every other step.
+ * slice page it is submitted automatically when JavaScript is available (the
+ * button is disabled while that happens, because the handover needs no user
+ * action); on the intro page (resuming an unfinished backup) it is a plain
+ * button. The POST carries the CSRF token like every other step.
  */
 function tar_continue_form(bool $auto_submit): string {
   $form = '<form method="POST" action="index.php" id="bkp-continue-form" onsubmit="this.querySelector(\'button\').disabled = true">'
@@ -909,7 +1001,12 @@ function tar_continue_form(bool $auto_submit): string {
     . '<button type="submit">'. spinner_icon() .'<span>Continue packing files</span></button>'
     . '</form>';
   if($auto_submit) {
-    $form .= '<script>document.getElementById(\'bkp-continue-form\').submit();</script>';
+    // Disable the button before handing over to the next request: the slice is
+    // packed without any user action, and a click would start a competing
+    // request while the server is still packing. form.submit() does not fire
+    // the onsubmit handler that disables the button, and it submits the form
+    // even with the button disabled (a programmatic submit needs no submitter)
+    $form .= '<script>var f=document.getElementById(\'bkp-continue-form\');f.querySelector(\'button\').disabled = true;f.submit();</script>';
   }
   return $form;
 }
@@ -1048,6 +1145,12 @@ if(!defined('BKP_SLICE_BYTES')) {
 }
 if(!defined('BKP_SLICE_SECONDS')) {
   define('BKP_SLICE_SECONDS', 25); // or at most 25 seconds per request
+}
+// Floor of the adaptive slice budget: even after slow slices the next slice
+// packs at least this many bytes of file data (or one entry, whichever fills
+// a slice first), so progress is never reduced to a crawl
+if(!defined('BKP_MIN_SLICE_BYTES')) {
+  define('BKP_MIN_SLICE_BYTES', 2097152); // 2 MB
 }
 $config = defined('CONFIG') && CONFIG == true;
 // Save disk space mode: optional, chosen during the setup. It skips the intermediate
@@ -1325,6 +1428,7 @@ if($authenticated) {
 $shell_status = [false, ''];
 $tar_bin = '';
 $tar_gnu = false;
+$timeout_bin = '';
 $dump_bin = '';
 $db_server = null;
 $detect_states = $save_disk_space_mode ? ['0', '1'] : ['0', '1', '2'];
@@ -1333,6 +1437,9 @@ if($authenticated && in_array($state, $detect_states, true)) {
   if($shell_status[0] && !$save_disk_space_mode && $state !== '2') {
     $tar_bin = find_binary(['tar']);
     $tar_gnu = $tar_bin !== '' && is_gnu_tar($tar_bin);
+    // coreutils timeout (or gtimeout on macOS) caps every tar run: hosts kill
+    // long running processes before any PHP-side time limit could react
+    $timeout_bin = $tar_bin !== '' ? find_binary(['timeout', 'gtimeout']) : '';
   }
   if(SITE_HAS_DB == true && ($save_disk_space_mode || $state !== '1')) {
     $db_server = detect_db_server(DB_HOST, DB_USER, DB_PASSWORD, DB_NAME);
@@ -1686,7 +1793,7 @@ session_write_close();
           // the next request, so no single request runs into the host's time
           // limit. Falls back to a single run when the host's tar cannot
           // append (self-test) or when there is nothing to slice.
-          [$bkp_data, $msg_state_data, $tar_pending] = create_file_backup($paths, $tar_bin, $tar_gnu, $script_rel);
+          [$bkp_data, $msg_state_data, $tar_pending] = create_file_backup($paths, $tar_bin, $tar_gnu, $script_rel, $timeout_bin);
         }
         else {
           $tar_pending = false;
