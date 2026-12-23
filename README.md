@@ -8,6 +8,7 @@ Create and download a backup of your website or application directly in the brow
 - Creates a dump of the database (MySQL/MariaDB) if one is configured
 - Combines both files into a ZIP archive and offers it for download
 - Optional **save disk space mode**: skips the intermediate TAR file and packs the files (including the database dump) directly into the ZIP – for webhosts with little disk space
+- Large downloads work on LiteSpeed hosting as well: the ZIP is handed to the webserver, which sends it directly from disk instead of through PHP (no HTTP 413 "file too large" errors)
 - Password protected: every action requires login, backups are not accessible directly
 - The directory of the script itself (including its configuration) is excluded from the backup
 - Uses shell commands (`tar`, `mysqldump`/`mariadb-dump`) when available, otherwise pure PHP (`PharData`, `mysqli`)
@@ -64,11 +65,18 @@ The ZIP of the save disk space mode contains the same files with the same names 
 
 The login expires after 30 minutes of inactivity. If you abandon a backup before the last step, the leftover files are removed automatically when you complete the next backup.
 
+## Download
+
+The ZIP is delivered only after login. How the bytes reach the browser depends on the server:
+
+- **LiteSpeed**: the script hands the file to the webserver (internal redirect via the `X-LiteSpeed-Location` header), which sends it directly from disk. This bypasses the PHP response size limits of LiteSpeed hosting that would otherwise reject large downloads with HTTP 413. The file itself stays unreachable directly: the generated `.htaccess` blocks direct hits on backup archives while the internal redirect still works.
+- **Apache and everything else**: the file is streamed in chunks through PHP, so even very large downloads never fill the server memory. The transfer stops as soon as the browser cancels the download.
+
 ## Security
 
 - Every action requires login; the password is stored as a bcrypt hash, never in plain text
 - All requests that change something are POST requests protected by a CSRF token
 - Backup files get a random name and can only be downloaded through the script after login
-- A generated `.htaccess` blocks direct access to `config.php`, backups, log and credential files
+- A generated `.htaccess` blocks direct access to `config.php`, backups, log and credential files; the rules adapt to Apache or LiteSpeed and are rewritten automatically when the server type changes
 - Database credentials are passed to `mysqldump`/`mariadb-dump` in a temporary option file, never on the command line
 - The script's own directory is excluded from the file archive, so `config.php` is never part of a backup

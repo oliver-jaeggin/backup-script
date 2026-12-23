@@ -156,13 +156,104 @@ function detect_db_server(string $host, string $user, string $password, string $
   }
 }
 
-/** Create a .htaccess that blocks direct access to config, backups and logs (Apache/LiteSpeed) */
+/** True when the webserver is LiteSpeed, which serves files itself (X-LiteSpeed-Location) */
+function is_litespeed(): bool {
+  return stripos((string) ($_SERVER['SERVER_SOFTWARE'] ?? ''), 'litespeed') !== false;
+}
+
+/**
+ * URI of a file under the document root, for the X-LiteSpeed-Location header.
+ * LiteSpeed only serves files inside the document root, so this returns null
+ * when the file lives outside of it (or the document root is unknown): the
+ * caller then falls back to streaming the file through PHP.
+ */
+function public_uri_for(string $absolute_path): ?string {
+  $file = realpath($absolute_path);
+  $doc_root = realpath((string) ($_SERVER['DOCUMENT_ROOT'] ?? ''));
+  if($file === false || $doc_root === false || !str_starts_with($file, $doc_root . '/')) {
+    return null;
+  }
+  $segments = explode('/', substr($file, strlen($doc_root) + 1));
+  return '/' . implode('/', array_map('rawurlencode', $segments));
+}
+
+/** Reduce a file name to characters that are safe in the Content-Disposition header */
+function safe_download_name(string $name): string {
+  return (string) preg_replace('/[^A-Za-z0-9._-]/', '_', $name);
+}
+
+/**
+ * Stream a file to the client in 256 KB chunks: large downloads are never
+ * buffered in memory and an aborted connection is noticed early.
+ */
+function stream_file(string $absolute_path): void {
+  $handle = @fopen($absolute_path, 'rb');
+  if($handle === false) {
+    return;
+  }
+  while(!feof($handle) && connection_status() === CONNECTION_NORMAL) {
+    $chunk = fread($handle, 262144);
+    if($chunk === false) {
+      break;
+    }
+    echo $chunk;
+    flush();
+  }
+  fclose($handle);
+}
+
+/**
+ * Create (or rewrite) the .htaccess that blocks direct access to config.php,
+ * backups and log files.
+ *
+ * The first line records the webserver the rules were written for. LiteSpeed
+ * needs special rules for the backup archives (they are delivered by an
+ * internal redirect, see the file itself), so the rules are replaced when the
+ * script moves to another kind of server or an older version created the file.
+ * A .htaccess that was not created by this script is never touched.
+ */
 function ensure_htaccess(): bool {
   $file = __DIR__ . '/.htaccess';
+  $mode = is_litespeed() ? 'litespeed' : 'apache';
   if(is_file($file)) {
-    return true;
+    $head = (string) file_get_contents($file, false, null, 0, 128);
+    if(str_starts_with($head, '# backup-script: '. $mode)) {
+      return true; // already written for this server type
+    }
+    if(!str_contains($head, 'backup script')) {
+      return true; // foreign file: leave it to its owner
+    }
+    // Wrong server type or an old version: the rules are replaced below
   }
-  $rules = <<<'HTACCESS'
+
+  if($mode === 'litespeed') {
+    $rules = <<<'HTACCESS'
+# backup-script: litespeed
+# Created by the backup script: block direct access to configuration, backups and log files
+<FilesMatch "(^config\.php|\.(log|txt|cnf))$">
+  <IfModule mod_authz_core.c>
+    Require all denied
+  </IfModule>
+  <IfModule !mod_authz_core.c>
+    Order allow,deny
+    Deny from all
+  </IfModule>
+</FilesMatch>
+
+# The backup archives are delivered by the webserver itself (X-LiteSpeed-Location
+# internal redirect from index.php?download=1), so a plain "deny" would break the
+# download. These rules block only direct hits: %{ORG_REQ_URI} holds the URI of the
+# original request, which is index.php for the redirect but the archive itself for
+# a direct call (LiteSpeed-specific variable).
+RewriteEngine On
+RewriteCond %{ORG_REQ_URI} \.(tar|sql|zip)$ [NC]
+RewriteRule .* - [R=403,F]
+
+HTACCESS;
+  }
+  else {
+    $rules = <<<'HTACCESS'
+# backup-script: apache
 # Created by the backup script: block direct access to configuration, backups and log files
 <FilesMatch "(^config\.php|\.(tar|sql|zip|log|txt|cnf))$">
   <IfModule mod_authz_core.c>
@@ -175,6 +266,7 @@ function ensure_htaccess(): bool {
 </FilesMatch>
 
 HTACCESS;
+  }
   return file_put_contents($file, $rules, LOCK_EX) !== false;
 }
 
@@ -762,7 +854,10 @@ $paths = null;
 if($authenticated) {
   $htaccess_ok = ensure_htaccess();
 
-  // Download the ZIP archive through PHP: the file itself is not accessible directly
+  // Download the ZIP archive. On LiteSpeed the webserver sends the file itself
+  // (X-LiteSpeed-Location internal redirect): PHP responses of several hundred
+  // MB are rejected with HTTP 413 on such hosts. Everywhere else the file is
+  // streamed in chunks, so it is never buffered in memory.
   if(isset($_GET['download'])) {
     $paths = backup_paths();
     if($paths !== null && is_file($paths['zip'])) {
@@ -770,10 +865,22 @@ if($authenticated) {
       while(ob_get_level() > 0) {
         ob_end_clean();
       }
+      $file_name = safe_download_name($paths['download']) . '.zip';
+      $uri = is_litespeed() ? public_uri_for($paths['zip']) : null;
       header('Content-Type: application/zip');
-      header('Content-Disposition: attachment; filename="'. $paths['download'] .'.zip"');
-      header('Content-Length: '. filesize($paths['zip']));
-      readfile($paths['zip']);
+      header('Content-Disposition: attachment; filename="'. $file_name .'"');
+      if($uri !== null) {
+        // The webserver reads the file from disk: no PHP response size limit applies
+        header('X-LiteSpeed-Location: '. $uri);
+        exit;
+      }
+      @set_time_limit(0);
+      // With zlib.output_compression the response is compressed on the fly,
+      // so its length is not known in advance
+      if(!ini_get('zlib.output_compression')) {
+        header('Content-Length: '. filesize($paths['zip']));
+      }
+      stream_file($paths['zip']);
       exit;
     }
     http_response_code(404);
