@@ -5,6 +5,7 @@ Create and download a backup of your website or application directly in the brow
 ## Features
 
 - Creates a TAR archive of all files in the document root
+- The TAR is packed in slices over several short requests (about 100 MB or 25 seconds each), so large backups survive webhosts with a strict execution time limit; the page continues automatically and an unfinished backup can be resumed
 - Creates a dump of the database (MySQL/MariaDB) if one is configured
 - Combines both files into a ZIP archive and offers it for download
 - Optional **save disk space mode**: skips the intermediate TAR file and packs the files (including the database dump) directly into the ZIP – for webhosts with little disk space
@@ -49,7 +50,7 @@ After the setup you are logged in and can create the first backup. To start a ne
 
 **Normal mode (default)**
 
-1. **Step 1 – Files**: creates a TAR archive of all files in the document root
+1. **Step 1 – Files**: creates a TAR archive of all files in the document root. The archive is packed in slices: every request packs as many files as fit into about 100 MB or 25 seconds (whichever comes first) and the page continues with the next slice automatically. This keeps every single request short enough for webhosts that kill long running PHP processes. If the page is closed or the connection is lost, the unfinished backup can be continued from the start page. When the host's `tar` cannot append to an archive (the script tests this automatically), or when file names contain line breaks, the archive is created in one run instead
 2. **Step 2 – Database**: creates a dump of the database (skipped when no database is configured)
 3. **Step 3 – ZIP**: combines the files into a ZIP archive
 4. **Step 4 – Cleanup**: provides the download link and deletes all files from the server afterwards

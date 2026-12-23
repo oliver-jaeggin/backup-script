@@ -325,6 +325,8 @@ function cleanup_backup_files(array $paths): array {
   foreach(['tar', 'sql', 'zip', 'txt', 'log', 'cnf'] as $extension) {
     $cleanup_files = array_merge($cleanup_files, glob(__DIR__ .'/*_bkp_*.'. $extension) ?: []);
   }
+  // leftover self-test files of the chunked backup (a request killed mid-test)
+  $cleanup_files = array_merge($cleanup_files, glob(__DIR__ .'/_bkp_st_*') ?: []);
   $cleanup_errors = remove_backup_files($cleanup_files);
 
   // cleanup log files of previous versions
@@ -544,6 +546,374 @@ function create_database_dump(array $paths, string $dump_bin): array {
   return [$bkp_db, $msg_state_db];
 }
 
+/** Human readable byte count for the progress display */
+function format_bytes(int $bytes): string {
+  if($bytes >= 1073741824) {
+    return number_format($bytes / 1073741824, 1) .' GB';
+  }
+  if($bytes >= 1048576) {
+    return number_format($bytes / 1048576, 1) .' MB';
+  }
+  if($bytes >= 1024) {
+    return number_format($bytes / 1024, 1) .' kB';
+  }
+  return $bytes .' bytes';
+}
+
+/**
+ * Walk the directory tree once (metadata only, no file contents are read) and
+ * collect what the slice-wise tar packs: regular files, symlinks (never
+ * followed) and empty directories. Non-empty directories are left out on
+ * purpose: tar creates them implicitly from the files below them, and listing
+ * them would make tar recurse into them (archiving files again that a slice
+ * has already packed).
+ * The script's own directory is pruned so config.php never ends up in the list.
+ * Returns [array entries, int bytes, bool has_newline_names].
+ */
+function scan_backup_tree(string $script_rel): array {
+  $entries = [];
+  $bytes = 0;
+  $has_newline = false;
+  $base = rtrim(SITE_BASE_DIR, '/');
+  $walk = function (string $dir) use (&$walk, &$entries, &$bytes, &$has_newline, $script_rel, $base): void {
+    foreach((array) @scandir($dir) as $name) {
+      if($name === '.' || $name === '..') {
+        continue;
+      }
+      $path = $dir .'/'. $name;
+      if(is_link($path)) {
+        // Symlinks are stored as links, the target is never packed twice
+        $entries[] = $path;
+        $has_newline = $has_newline || str_contains($name, "\n");
+        continue;
+      }
+      if(is_dir($path)) {
+        if($script_rel !== '' && substr($path, strlen($base) + 1) === $script_rel) {
+          continue; // the script's own directory (config.php) is not part of the backup
+        }
+        $count_before = count($entries);
+        $walk($path);
+        if(count($entries) === $count_before) {
+          $entries[] = $path; // nothing left inside: keep it as an empty directory
+        }
+        continue;
+      }
+      $entries[] = $path;
+      $size = @filesize($path);
+      $bytes += $size !== false ? (int) $size : 0;
+      $has_newline = $has_newline || str_contains($name, "\n");
+    }
+  };
+  $walk($base);
+  return [$entries, $bytes, $has_newline];
+}
+
+/**
+ * Test once per backup whether the host's tar can build the archive slice by
+ * slice: create a small archive from a file list, append a second list and read
+ * the members back. A host whose tar fails this cannot continue the chunked
+ * backup; the caller then falls back to the classic single-run archive.
+ */
+function tar_append_supported(string $tar_bin): bool {
+  $files = [];
+  foreach(['_bkp_st_a', '_bkp_st_b', '_bkp_st_l1', '_bkp_st_l2', '_bkp_st_arc'] as $prefix) {
+    // The self-test runs in the script's own directory: unlike a temp
+    // directory it is guaranteed to be writable here (the backup files are
+    // written there anyway). The files are removed before the backup scans
+    // the tree, so they never end up in the archive.
+    $tmp = @tempnam(__DIR__, $prefix);
+    if($tmp === false) {
+      // Cannot create test files: the chunked backup cannot run, use the safe path
+      foreach($files as $file) {
+        @unlink($file);
+      }
+      return false;
+    }
+    $files[] = $tmp;
+  }
+  [$file_a, $file_b, $list_a, $list_b, $archive] = $files;
+
+  file_put_contents($file_a, "backup self-test a\n");
+  file_put_contents($file_b, "backup self-test b\n");
+  file_put_contents($list_a, $file_a ."\n");
+  file_put_contents($list_b, $file_b ."\n");
+
+  $exit_code = 0;
+  $output = [];
+  @exec(escapeshellarg($tar_bin) .' -c -f '. escapeshellarg($archive) .' -T '. escapeshellarg($list_a) .' 2>/dev/null', $output, $exit_code);
+  if($exit_code === 0) {
+    @exec(escapeshellarg($tar_bin) .' -r -f '. escapeshellarg($archive) .' -T '. escapeshellarg($list_b) .' 2>/dev/null', $output, $exit_code);
+  }
+  if($exit_code === 0) {
+    $output = [];
+    @exec(escapeshellarg($tar_bin) .' -t -f '. escapeshellarg($archive) .' 2>/dev/null', $output, $exit_code);
+    $listing = implode("\n", $output);
+    $exit_code = str_contains($listing, basename($file_a)) && str_contains($listing, basename($file_b)) ? 0 : 1;
+  }
+
+  foreach($files as $file) {
+    @unlink($file);
+  }
+  return $exit_code === 0;
+}
+
+/**
+ * Archive the whole tree in one tar run (the classic behaviour of this script).
+ * Used when the host's tar cannot append (self-test failed), when file names
+ * contain line breaks (tar -T cannot read them safely) or when there is
+ * nothing to slice. Returns [bool success, string message, bool pending].
+ */
+function run_tar_oneshot(array $paths, string $tar_bin, bool $tar_gnu, string $script_rel): array {
+  $file_name_data = $paths['tar'];
+  $index_file = $paths['base'] .'_index.txt';
+  $log_file = $paths['base'] .'_tar.log';
+
+  // Remove leftovers from previous runs so the result check can't be fooled
+  @unlink($file_name_data);
+  @unlink($index_file);
+  @unlink($log_file);
+
+  // tar stores member names relative to the filesystem root (the leading
+  // slash is removed), so the exclude pattern is built the same way
+  $exclude_opt = '';
+  if($script_rel !== '') {
+    $member_root = ltrim(rtrim(SITE_BASE_DIR, '/'), '/');
+    $exclude_pattern = ($member_root !== '' ? $member_root .'/': '') . $script_rel;
+    // fnmatch metacharacters would make the pattern match unintended paths
+    if(strpbrk($exclude_pattern, '*?[]\\') === false) {
+      $exclude_opt = ' --exclude='. escapeshellarg($exclude_pattern);
+    }
+  }
+
+  // Every argument is escaped: no value from the configuration can inject shell commands
+  // --index-file (list of archived files) is only supported by GNU tar
+  $cmd_data = escapeshellarg($tar_bin)
+    . $exclude_opt
+    . ($tar_gnu ? ' --index-file='. escapeshellarg($index_file) .' -v' : '')
+    .' -c -f '. escapeshellarg($file_name_data)
+    .' '. escapeshellarg(rtrim(SITE_BASE_DIR, '/') .'/')
+    .' 2> '. escapeshellarg($log_file);
+  $output = [];
+  $exit_code = -1;
+  exec($cmd_data, $output, $exit_code);
+
+  $log_data = file_exists($log_file) ? trim((string) file_get_contents($log_file)) : '';
+
+  if($exit_code === 0) {
+    $msg_state_data = 'Compressing files done';
+    if(file_exists($index_file)) {
+      $msg_state_data .= ' ('. count(file($index_file)) .' files archived)';
+    }
+    $result = [true, $msg_state_data, false];
+  }
+  elseif($exit_code === 1 && $tar_gnu) {
+    // GNU tar exit code 1 = warnings only (e.g. "file changed as we read it"), archive is usable
+    $result = [true, 'Archive created, but tar reported warnings:<pre>'. h($log_data) .'</pre>', false];
+  }
+  else {
+    $result = [false, 'Error during compressing files, tar exited with code '. (int) $exit_code .'. Command:<br><pre>'. h($cmd_data) .'</pre>'. ($log_data !== '' ? '<pre>'. h($log_data) .'</pre>' : ''), false];
+  }
+
+  @unlink($index_file);
+  @unlink($log_file);
+  return $result;
+}
+
+/**
+ * Create the TAR archive of the file backup in slices: every call packs as
+ * many entries as fit into BKP_SLICE_BYTES or BKP_SLICE_SECONDS and then hands
+ * over to the next request, so no single request runs into the host's time
+ * limit. The progress (entry list, position, archive size) is kept in small
+ * files next to the archive, which also makes an interrupted slice safe: a
+ * request killed while tar was appending leaves garbage behind the last good
+ * state, and the next call truncates it away before it continues.
+ *
+ * Returns [bool success, string message, bool pending]; pending=true means
+ * more slices follow and the caller should render the continue page.
+ */
+function create_file_backup(array $paths, string $tar_bin, bool $tar_gnu, string $script_rel): array {
+  $tar_file = $paths['tar'];
+  $list_file = $paths['base'] .'_files.txt';
+  $state_file = $paths['base'] .'_chunk.txt';
+  $slice_file = $paths['base'] .'_slice.txt';
+  $log_file = $paths['base'] .'_tar.log';
+
+  $state = is_file($state_file) ? json_decode((string) file_get_contents($state_file), true) : null;
+  if(!is_array($state) || !isset($state['pos'], $state['total_files'], $state['total_bytes'], $state['tar_size'])) {
+    $state = null;
+  }
+
+  if($state === null) {
+    // First request of a backup: test once whether this tar can append, then
+    // collect the list of entries to pack (see scan_backup_tree)
+    if(!tar_append_supported($tar_bin)) {
+      return run_tar_oneshot($paths, $tar_bin, $tar_gnu, $script_rel);
+    }
+    [$entries, $total_bytes, $has_newline] = scan_backup_tree($script_rel);
+    if($entries === [] || $has_newline) {
+      // Nothing to slice, or names tar -T cannot read: the classic single run
+      // archives the tree correctly (e.g. an almost empty site)
+      return run_tar_oneshot($paths, $tar_bin, $tar_gnu, $script_rel);
+    }
+    $state = [
+      'pos'          => 0,
+      'total_files'  => count($entries),
+      'total_bytes'  => $total_bytes,
+      'packed_files' => 0,
+      'packed_bytes' => 0,
+      'slices'       => 0,
+      'warn_slices'  => 0,
+      'tar_size'     => 0,
+    ];
+    if(file_put_contents($list_file, implode("\n", $entries) ."\n") === false) {
+      return [false, 'The entry list of the backup could not be written. Check the write permissions of the script directory.', false];
+    }
+  }
+  elseif(!is_file($list_file)) {
+    return [false, 'The entry list of the running backup is missing. Please start the backup again with step 1.', false];
+  }
+
+  // Roll back a slice that was interrupted (e.g. the host killed the request
+  // while tar was appending): the archive is cut back to the last good state
+  if(is_file($tar_file)) {
+    clearstatcache();
+    $current_size = (int) filesize($tar_file);
+    if($current_size > (int) $state['tar_size']) {
+      // ftruncate() needs a stream resource, not a path
+      $handle = @fopen($tar_file, 'r+');
+      $truncated = $handle !== false && @ftruncate($handle, (int) $state['tar_size']);
+      if($handle !== false) {
+        fclose($handle);
+      }
+      if(!$truncated) {
+        return [false, 'The archive "'. h(basename($tar_file)) .'" could not be rolled back to its last good state (found '. $current_size .' bytes, expected '. (int) $state['tar_size'] .'). Please start the backup again with step 1.', false];
+      }
+    }
+    elseif($current_size < (int) $state['tar_size']) {
+      return [false, 'The archive "'. h(basename($tar_file)) .'" is smaller than expected (found '. $current_size .' bytes, expected '. (int) $state['tar_size'] .'). Please start the backup again with step 1.', false];
+    }
+  }
+  elseif((int) $state['pos'] > 0) {
+    // The archive vanished while the backup was running: appending to a
+    // missing archive would silently start a new one and lose the earlier
+    // slices, so the backup has to be restarted
+    return [false, 'The archive "'. h(basename($tar_file)) .'" of the running backup is missing. Please start the backup again with step 1.', false];
+  }
+
+  // Take the next entries until a slice limit is reached; at least one entry
+  // is always packed. Deleted entries are not skipped: tar reports them (its
+  // exit code 1 is treated as a warning), everything else is packed.
+  $pos = (int) $state['pos'];
+  $handle = @fopen($list_file, 'rb');
+  if($handle === false) {
+    return [false, 'The entry list of the running backup cannot be read. Please start the backup again with step 1.', false];
+  }
+  $slice = [];
+  $slice_bytes = 0;
+  $slice_start = microtime(true);
+  $skipped = 0;
+  while(($line = fgets($handle)) !== false) {
+    if(substr($line, -1) === "\n") {
+      $line = substr($line, 0, -1);
+    }
+    if($skipped < $pos) {
+      $skipped++;
+      continue;
+    }
+    if($slice !== [] && ($slice_bytes >= BKP_SLICE_BYTES || microtime(true) - $slice_start >= BKP_SLICE_SECONDS)) {
+      break;
+    }
+    $slice[] = $line;
+    // Symlinks cost nothing: tar stores the link, not the target
+    $slice_bytes += is_link($line) ? 0 : (int) @filesize($line);
+  }
+  fclose($handle);
+  if($slice === []) {
+    return [false, 'The entry list of the running backup is inconsistent. Please start the backup again with step 1.', false];
+  }
+
+  // The first slice creates the archive, every later slice appends to it.
+  // No --exclude is needed: scan_backup_tree() already left out the script's directory.
+  $first_slice = $pos === 0;
+  file_put_contents($slice_file, implode("\n", $slice) ."\n");
+  @unlink($log_file);
+  $cmd_data = escapeshellarg($tar_bin)
+    . ($first_slice ? ' -c' : ' -r')
+    . ' -f '. escapeshellarg($tar_file)
+    .' -T '. escapeshellarg($slice_file)
+    .' 2> '. escapeshellarg($log_file);
+  $output = [];
+  $exit_code = -1;
+  exec($cmd_data, $output, $exit_code);
+  $log_data = file_exists($log_file) ? trim((string) file_get_contents($log_file)) : '';
+  @unlink($slice_file);
+
+  if($exit_code !== 0 && $exit_code !== 1) {
+    return [false, 'Error during compressing files, tar exited with code '. (int) $exit_code .'. Command:<br><pre>'. h($cmd_data) .'</pre>'. ($log_data !== '' ? '<pre>'. h($log_data) .'</pre>' : ''), false];
+  }
+
+  $warning = false;
+  if($exit_code === 1) {
+    // Warnings only (e.g. a file was deleted between the scan and this slice,
+    // or changed while it was read): everything that exists is in the archive
+    $warning = true;
+    $state['warn_slices'] = (int) $state['warn_slices'] + 1;
+  }
+
+  // Record the progress, including the size of the archive: the next request
+  // uses it to roll back a slice that was interrupted mid-write
+  $state['pos'] = $pos + count($slice);
+  $state['packed_files'] = (int) $state['packed_files'] + count($slice);
+  $state['packed_bytes'] = (int) $state['packed_bytes'] + $slice_bytes;
+  $state['slices'] = (int) $state['slices'] + 1;
+  clearstatcache();
+  $state['tar_size'] = is_file($tar_file) ? (int) filesize($tar_file) : 0;
+  if(file_put_contents($state_file, json_encode($state)) === false) {
+    return [false, 'The backup progress could not be saved. Please start the backup again with step 1.', false];
+  }
+  @unlink($log_file);
+
+  if((int) $state['pos'] >= (int) $state['total_files']) {
+    // Done: the entry list and the progress file are no longer needed
+    @unlink($list_file);
+    @unlink($state_file);
+    $msg_state_data = 'Compressing files done ('. (int) $state['total_files'] .' files in '. (int) $state['slices'] .' slices)';
+    if((int) $state['warn_slices'] > 0) {
+      $msg_state_data .= ', tar reported warnings in '. (int) $state['warn_slices'] .' slice(s)';
+    }
+    return [true, $msg_state_data, false];
+  }
+
+  $msg_state_data = 'Packed '. (int) $state['slices'] .' slice(s): '. format_bytes((int) $state['packed_bytes']) .' of ~'. format_bytes((int) $state['total_bytes']) .' ('. (int) $state['packed_files'] .' of '. (int) $state['total_files'] .' files). Continuing with the next slice&hellip;';
+  if((int) $state['warn_slices'] > 0) {
+    $msg_state_data .= '<br>tar reported warnings in '. (int) $state['warn_slices'] .' slice(s) so far.';
+  }
+  if($warning) {
+    $msg_state_data .= '<br>tar reported warnings in this slice:<pre>'. h($log_data) .'</pre>';
+  }
+  return [true, $msg_state_data, true];
+}
+
+/**
+ * Form that continues the slice-wise file backup with the next request. On the
+ * slice page it is submitted automatically when JavaScript is available; on the
+ * intro page (resuming an unfinished backup) it is a plain button. The POST
+ * carries the CSRF token like every other step.
+ */
+function tar_continue_form(bool $auto_submit): string {
+  $form = '<form method="POST" action="index.php" id="bkp-continue-form" onsubmit="this.querySelector(\'button\').disabled = true">'
+    . csrf_field()
+    . '<input type="hidden" name="action" value="step">'
+    . '<input type="hidden" name="step" value="1">'
+    . '<input type="hidden" name="chunk_continue" value="1">'
+    . '<button type="submit">'. spinner_icon() .'<span>Continue packing files</span></button>'
+    . '</form>';
+  if($auto_submit) {
+    $form .= '<script>document.getElementById(\'bkp-continue-form\').submit();</script>';
+  }
+  return $form;
+}
+
 /**
  * Create the ZIP archive of the save disk space mode: the files of SITE_BASE_DIR
  * are packed directly into the ZIP (no intermediate TAR), together with the
@@ -668,6 +1038,16 @@ header('Cache-Control: no-store, max-age=0');
 
 if(is_file(CONFIG_FILE)) {
   include CONFIG_FILE;
+}
+// Slice limits of the chunked TAR backup: every request packs entries until
+// one of the limits is reached, then hands over to the next request, so no
+// single request runs into the host's time limit. config.php may override
+// them (e.g. for tests).
+if(!defined('BKP_SLICE_BYTES')) {
+  define('BKP_SLICE_BYTES', 104857600); // 100 MB of file data per request
+}
+if(!defined('BKP_SLICE_SECONDS')) {
+  define('BKP_SLICE_SECONDS', 25); // or at most 25 seconds per request
 }
 $config = defined('CONFIG') && CONFIG == true;
 // Save disk space mode: optional, chosen during the setup. It skips the intermediate
@@ -899,11 +1279,23 @@ if($authenticated) {
       $notice = 'Your session has expired. Please start the backup again.';
     }
     elseif(in_array($requested_step, $valid_steps, true)) {
-      if($requested_step === '1') {
+      // A continue request (chunk_continue) resumes the running file backup
+      // with the next slice; any other step 1 starts a fresh backup
+      $chunk_continue = $requested_step === '1' && post_value('chunk_continue') === '1';
+      if($requested_step === '1' && !$chunk_continue) {
         // Remove the files of a previous, unfinished backup of this session
         $previous = backup_paths();
         if($previous !== null) {
-          remove_backup_files([$previous['tar'], $previous['sql'], $previous['zip']]);
+          remove_backup_files([
+            $previous['tar'],
+            $previous['sql'],
+            $previous['zip'],
+            $previous['base'] .'_files.txt',
+            $previous['base'] .'_chunk.txt',
+            $previous['base'] .'_slice.txt',
+            $previous['base'] .'_tar.log',
+            $previous['base'] .'_index.txt',
+          ]);
         }
         // A random token makes the file names impossible to guess
         $_SESSION['bkp_base'] = date('ymd') .'_bkp_'. SITE_NAME .'_'. bin2hex(random_bytes(16));
@@ -1268,6 +1660,16 @@ session_write_close();
             Database dump: <?= $dump_bin !== '' ? h($dump_bin) : 'PHP (mysqli)'; ?>
           <?php endif; ?>
         </i></p>
+        <?php
+        // An unfinished chunked file backup (started in an earlier request) can
+        // be continued from the intro page, not just from the slice page
+        $resume_paths = backup_paths();
+        $chunk_resume = $resume_paths !== null && is_file($resume_paths['base'] .'_chunk.txt');
+        ?>
+        <?php if($chunk_resume): ?>
+          <p>A file backup is in progress. Continue it:</p>
+          <?= tar_continue_form(false); ?>
+        <?php endif; ?>
         <?= step_button('1', 'Backup files'); ?>
 
       <?php elseif($state === '1'): ?>
@@ -1279,59 +1681,15 @@ session_write_close();
         $script_rel = script_dir_relative();
 
         if($tar_bin !== '') {
-          $index_file = $paths['base'] .'_index.txt';
-          $log_file = $paths['base'] .'_tar.log';
-
-          // Remove leftovers from previous runs so the result check can't be fooled
-          @unlink($file_name_data);
-          @unlink($index_file);
-          @unlink($log_file);
-
-          // tar stores member names relative to the filesystem root (the leading
-          // slash is removed), so the exclude pattern is built the same way
-          $exclude_opt = '';
-          if($script_rel !== '') {
-            $member_root = ltrim(rtrim(SITE_BASE_DIR, '/'), '/');
-            $exclude_pattern = ($member_root !== '' ? $member_root .'/': '') . $script_rel;
-            // fnmatch metacharacters would make the pattern match unintended paths
-            if(strpbrk($exclude_pattern, '*?[]\\') === false) {
-              $exclude_opt = ' --exclude='. escapeshellarg($exclude_pattern);
-            }
-          }
-
-          // Every argument is escaped: no value from the configuration can inject shell commands
-          // --index-file (list of archived files) is only supported by GNU tar
-          $cmd_data = escapeshellarg($tar_bin)
-            . $exclude_opt
-            . ($tar_gnu ? ' --index-file='. escapeshellarg($index_file) .' -v' : '')
-            .' -c -f '. escapeshellarg($file_name_data)
-            .' '. escapeshellarg(rtrim(SITE_BASE_DIR, '/') .'/')
-            .' 2> '. escapeshellarg($log_file);
-          exec($cmd_data, $output_data, $exit_code);
-
-          $log_data = file_exists($log_file) ? trim(file_get_contents($log_file)) : '';
-
-          if($exit_code === 0) {
-            $bkp_data = true;
-            $msg_state_data = 'Compressing files done';
-            if(file_exists($index_file)) {
-              $msg_state_data .= ' ('. count(file($index_file)) .' files archived)';
-            }
-          }
-          elseif($exit_code === 1 && $tar_gnu) {
-            // GNU tar exit code 1 = warnings only (e.g. "file changed as we read it"), archive is usable
-            $bkp_data = true;
-            $msg_state_data = 'Archive created, but tar reported warnings:<pre>'. h($log_data) .'</pre>';
-          }
-          else {
-            $bkp_data = false;
-            $msg_state_data = 'Error during compressing files, tar exited with code '. (int) $exit_code .'. Command:<br><pre>'. h($cmd_data) .'</pre>'. ($log_data !== '' ? '<pre>'. h($log_data) .'</pre>' : '');
-          }
-
-          @unlink($index_file);
-          @unlink($log_file);
+          // Slice-wise packing: every request packs as many entries as fit
+          // into BKP_SLICE_BYTES / BKP_SLICE_SECONDS and then hands over to
+          // the next request, so no single request runs into the host's time
+          // limit. Falls back to a single run when the host's tar cannot
+          // append (self-test) or when there is nothing to slice.
+          [$bkp_data, $msg_state_data, $tar_pending] = create_file_backup($paths, $tar_bin, $tar_gnu, $script_rel);
         }
         else {
+          $tar_pending = false;
           @unlink($file_name_data);
           try {
             // buildFromDirectory() has no way to exclude paths, so the directory
@@ -1363,12 +1721,16 @@ session_write_close();
           }
         }
         // Verify the archive really exists and is not empty
-        if($bkp_data && (!file_exists($file_name_data) || filesize($file_name_data) === 0)) {
+        if($bkp_data && !$tar_pending && (!file_exists($file_name_data) || filesize($file_name_data) === 0)) {
           $bkp_data = false;
           $msg_state_data = 'The archive "'. h(basename($file_name_data)) .'" is missing or empty although no error was reported.';
         }
         ?>
-        <?php if($bkp_data == true): ?>
+        <?php if($tar_pending): ?>
+          <p>File backup in progress&hellip;</p>
+          <p><?= $msg_state_data; ?></p>
+          <?= tar_continue_form(true); ?>
+        <?php elseif($bkp_data == true): ?>
           <p>Created backup of all files successfully🎉</p>
           <p><?= $msg_state_data; ?></p>
           <?php echo SITE_HAS_DB == true ? '<p>Go on with backup of database:</p><pre>'. h(DB_NAME) .'</pre>' : '<p>Compress data in a ZIP archive and prepare for download:</p>'; ?>
